@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import ImageLightbox from "@/components/ui/ImageLightbox";
 import { useFeedback } from "@/components/ui/Feedback";
 import DashboardShell from "@/components/ui/DashboardShell";
+import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
 import { FilePicker } from "@/components/ui/Attachments";
 import EventCalendar from "@/components/ui/EventCalendar";
 import { uploadAttachments, validateFiles, peso, regState } from "@/lib/eventHelpers";
@@ -26,6 +27,8 @@ const EVENT_THUMB =
   "relative w-full md:w-56 h-44 md:h-40 flex-shrink-0 self-start rounded-xl overflow-hidden bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 group";
 
 const TOURIST_REG_OVERRIDE_KEY = "daet_tourist_reg_overrides_v1";
+const PH_MOBILE_REGEX = /^(09|\+639)\d{9}$/;
+const normalizePhoneInput = (raw) => (raw || "").replace(/[\s-]/g, "");
 
 const getImageUrl = (urlField) => {
   if (!urlField) return "";
@@ -170,14 +173,99 @@ const resolveRegistrationSerial = (r) => {
   return "";
 };
 
+const cleanRegRejectionReason = (raw) => {
+  if (!raw) return "";
+  return String(raw)
+    .replace(/\[REFUND:\s*[^\]]+\]/gi, "")
+    .replace(/\[RESCHEDULE_CHOICE:\s*[^\]]+\]/gi, "")
+    .trim();
+};
+
+const parseRegSyncMeta = (r) => {
+  const raw = String(r?.rejection_reason || "");
+  const refundMatch = raw.match(/\[REFUND:\s*([^\]]+)\]/i);
+  const choiceMatch = raw.match(/\[RESCHEDULE_CHOICE:\s*([^\]]+)\]/i);
+  return {
+    refundTag: refundMatch ? norm(refundMatch[1]) : "",
+    choiceTag: choiceMatch ? norm(choiceMatch[1]) : "",
+  };
+};
+
+const buildFallbackSyncReason = (existingReason, { refundTag, choiceTag } = {}) => {
+  const base = cleanRegRejectionReason(existingReason);
+  const existingMeta = parseRegSyncMeta({ rejection_reason: existingReason });
+  const nextRefund = refundTag !== undefined ? refundTag : existingMeta.refundTag;
+  const nextChoice = choiceTag !== undefined ? choiceTag : existingMeta.choiceTag;
+  const tags = [];
+  if (nextRefund) tags.push(`[REFUND:${nextRefund.toUpperCase()}]`);
+  if (nextChoice) tags.push(`[RESCHEDULE_CHOICE:${nextChoice}]`);
+  const merged = [base, ...tags].filter(Boolean).join(" ").trim();
+  return merged || null;
+};
+
+const resolveRescheduleChoice = (r) => {
+  if (!r) return "";
+  if (r.reschedule_choice) return norm(r.reschedule_choice);
+  return parseRegSyncMeta(r).choiceTag;
+};
+
+const isTouristRefundConfirmed = (r) => {
+  if (!r) return false;
+  const meta = parseRegSyncMeta(r);
+  const choice = resolveRescheduleChoice(r);
+  return (
+    r.tourist_refund_confirmed === true ||
+    norm(r.tourist_refund_confirmed) === "true" ||
+    Boolean(r.tourist_refund_confirmed_at) ||
+    choice === "refund_confirmed" ||
+    meta.refundTag === "confirmed" ||
+    meta.refundTag === "tourist_confirmed"
+  );
+};
+
 const resolveRefundState = (r) => {
   if (!r) return "none";
   const raw = norm(r.refund_status);
   const regRaw = norm(r.registration_status);
-  if (raw === "refunded" || regRaw === "refunded" || r.refund_confirmed === true || Boolean(r.refunded_at)) {
+  const meta = parseRegSyncMeta(r);
+  const choice = resolveRescheduleChoice(r);
+  if (
+    raw === "refunded" ||
+    raw === "approved" ||
+    raw === "refund approved" ||
+    raw === "refund_approved" ||
+    raw === "confirmed" ||
+    raw === "refund confirmed" ||
+    raw === "refund_confirmed" ||
+    raw === "completed" ||
+    raw === "processed" ||
+    raw === "sent" ||
+    regRaw === "refunded" ||
+    regRaw === "refund approved" ||
+    meta.refundTag === "refunded" ||
+    meta.refundTag === "approved" ||
+    meta.refundTag === "confirmed" ||
+    meta.refundTag === "tourist_confirmed" ||
+    r.refund_confirmed === true ||
+    norm(r.refund_confirmed) === "true" ||
+    r.organizer_refund_confirmed === true ||
+    norm(r.organizer_refund_confirmed) === "true" ||
+    Boolean(r.refunded_at) ||
+    Boolean(r.refund_approved_at) ||
+    isTouristRefundConfirmed(r)
+  ) {
     return "refunded";
   }
-  if (raw === "requested" || raw === "refund requested" || regRaw === "refund requested") {
+  if (
+    raw === "requested" ||
+    raw === "refund requested" ||
+    raw === "refund_requested" ||
+    raw === "pending" ||
+    raw === "pending refund" ||
+    regRaw === "refund requested" ||
+    meta.refundTag === "requested" ||
+    choice === "refund_requested"
+  ) {
     return "requested";
   }
   return "none";
@@ -240,7 +328,6 @@ const formatDate = (v) => {
 export default function TouristDashboardPage() {
   const router = useRouter();
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
-  const [pwSaved, setPwSaved] = useState(false);
 
   const [activeTab, setActiveTab] = useState("my-events");
 
@@ -269,6 +356,8 @@ export default function TouristDashboardPage() {
   const [rawAllEvents, setRawAllEvents] = useState([]);
   const [interestedRaw, setInterestedRaw] = useState([]);
   const now = useNow(30000);
+  const syncInFlightRef = useRef(false);
+  const userIdRef = useRef(null);
 
   const [dismissedNotifs, setDismissedNotifs] = useState(new Set());
   const [hiddenCancelledIds, setHiddenCancelledIds] = useState(() => new Set());
@@ -276,6 +365,17 @@ export default function TouristDashboardPage() {
   const [busyCheckInId, setBusyCheckInId] = useState(null);
   const [busyScheduleChoiceId, setBusyScheduleChoiceId] = useState(null);
   const [copiedSerialId, setCopiedSerialId] = useState("");
+
+  const [isEditingProfile, setIsEditingProfile] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [editProfileForm, setEditProfileForm] = useState({
+    full_name: "",
+    contact_number: "",
+    age: "",
+    sex: "",
+    civil_status: "",
+    address: "",
+  });
 
   const eventsMap = useMemo(() => {
     const live = {};
@@ -303,9 +403,6 @@ export default function TouristDashboardPage() {
   const [resubProof, setResubProof] = useState([]);
   const [resubSaving, setResubSaving] = useState(false);
 
-  const [newEmail, setNewEmail] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-
   const persistRegOverride = (regId, patch) => {
     setRegOverrides((prev) => {
       const key = String(regId);
@@ -315,6 +412,124 @@ export default function TouristDashboardPage() {
       } catch (e) {}
       return next;
     });
+  };
+
+  const clearRegOverride = (regId) => {
+    setRegOverrides((prev) => {
+      const key = String(regId);
+      if (!prev || !prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      try {
+        window.localStorage.setItem(TOURIST_REG_OVERRIDE_KEY, JSON.stringify(next));
+      } catch (e) {}
+      return next;
+    });
+  };
+
+  const reconcileRegOverrides = (rows) => {
+    setRegOverrides((prev) => {
+      if (!prev || Object.keys(prev).length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      rows.forEach((row) => {
+        const key = String(row.id);
+        const cached = next[key];
+        if (!cached) return;
+
+        const updated = { ...cached };
+        let entryChanged = false;
+
+        const liveStatus = norm(row.registration_status);
+        const cachedStatus = norm(updated.registration_status);
+        if (
+          (cachedStatus === "resubmitted" || cachedStatus === "pending") &&
+          (liveStatus === "confirmed" || liveStatus === "rejected")
+        ) {
+          delete updated.registration_status;
+          entryChanged = true;
+        }
+
+        const liveRefund = resolveRefundState(row);
+        const cachedRefund = resolveRefundState(updated);
+        if (liveRefund === "refunded" && cachedRefund !== "refunded") {
+          delete updated.refund_status;
+          delete updated.refund_requested_at;
+          if (norm(updated.reschedule_choice) === "refund_requested") {
+            delete updated.reschedule_choice;
+          }
+          entryChanged = true;
+        } else if (
+          liveRefund !== "refunded" &&
+          (cachedRefund === "refunded" || isTouristRefundConfirmed(updated))
+        ) {
+          delete updated.refund_status;
+          delete updated.refunded_at;
+          delete updated.refund_confirmed;
+          delete updated.tourist_refund_confirmed;
+          delete updated.tourist_refund_confirmed_at;
+          if (norm(updated.reschedule_choice) === "refund_confirmed") {
+            delete updated.reschedule_choice;
+          }
+          entryChanged = true;
+        } else if (liveRefund === "requested" && updated.refund_status) {
+          delete updated.refund_status;
+          delete updated.refund_requested_at;
+          if (norm(updated.reschedule_choice) === "refund_requested") {
+            delete updated.reschedule_choice;
+          }
+          entryChanged = true;
+        }
+
+        if (isTouristRefundConfirmed(row) && isTouristRefundConfirmed(updated)) {
+          delete updated.tourist_refund_confirmed;
+          delete updated.tourist_refund_confirmed_at;
+          if (norm(updated.reschedule_choice) === "refund_confirmed") {
+            delete updated.reschedule_choice;
+          }
+          entryChanged = true;
+        }
+
+        if (resolveAttendanceState(row) === "confirmed" && updated.attendance_status) {
+          delete updated.attendance_status;
+          delete updated.checked_in_at;
+          entryChanged = true;
+        }
+
+        if (entryChanged) {
+          changed = true;
+          if (Object.keys(updated).length === 0) {
+            delete next[key];
+          } else {
+            next[key] = updated;
+          }
+        }
+      });
+
+      if (changed) {
+        try {
+          window.localStorage.setItem(TOURIST_REG_OVERRIDE_KEY, JSON.stringify(next));
+        } catch (e) {}
+        return next;
+      }
+      return prev;
+    });
+  };
+
+  const updateRegistrationWithFallback = async (regId, ownerId, candidatePayloads) => {
+    let lastError = null;
+    for (const payload of candidatePayloads) {
+      const { error } = await supabase
+        .from("event_registrations")
+        .update(payload)
+        .eq("id", regId)
+        .eq("user_id", ownerId);
+
+      if (!error) return null;
+      lastError = error;
+      if (!isMissingColumnError(error)) return error;
+    }
+    return lastError;
   };
 
   const handleCopySerial = async (serialText, label = "Serial ID") => {
@@ -328,7 +543,81 @@ export default function TouristDashboardPage() {
     }
   };
 
+  const startEditingProfile = () => {
+    const rawSex = profile?.sex || profile?.gender || "";
+    const rawCivil = profile?.civil_status || "";
+    setEditProfileForm({
+      full_name: profile?.full_name || "",
+      contact_number: profile?.contact_number || profile?.phone_number || profile?.phone || "",
+      age: profile?.age != null && profile?.age !== "" ? String(profile.age) : "",
+      sex: ["Male", "Female"].includes(rawSex) ? rawSex : "",
+      civil_status: ["Single", "Married", "Widowed", "Separated"].includes(rawCivil) ? rawCivil : "",
+      address: profile?.home_address || profile?.address || "",
+    });
+    setIsEditingProfile(true);
+  };
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    if (!user?.id) return;
+
+    const trimmedName = editProfileForm.full_name.trim();
+    const cleanPhone = normalizePhoneInput(editProfileForm.contact_number).trim();
+    const parsedAge = parseInt(editProfileForm.age, 10);
+
+    if (!trimmedName) {
+      return notify("Please enter your full name.");
+    }
+    if (!editProfileForm.age || isNaN(parsedAge) || parsedAge < 13 || parsedAge > 120) {
+      return notify("Please enter a valid age (13 to 120).");
+    }
+    if (!["Male", "Female"].includes(editProfileForm.sex)) {
+      return notify("Please select your sex / gender.");
+    }
+    if (cleanPhone && !PH_MOBILE_REGEX.test(cleanPhone)) {
+      return notify("Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX).");
+    }
+
+    setSavingProfile(true);
+    try {
+      const updatePayload = {
+        full_name: trimmedName,
+        contact_number: cleanPhone || null,
+        age: parsedAge,
+        sex: editProfileForm.sex,
+        civil_status: editProfileForm.civil_status || null,
+        address: editProfileForm.address.trim() || null,
+      };
+
+      const { data: updatedProfile, error } = await supabase
+        .from("profiles")
+        .update(updatePayload)
+        .eq("id", user.id)
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      if (trimmedName !== (profile?.full_name || "")) {
+        await supabase.auth.updateUser({
+          data: { full_name: trimmedName },
+        });
+      }
+
+      setProfile((prev) => ({ ...(prev || {}), ...(updatedProfile || updatePayload) }));
+      setIsEditingProfile(false);
+      notify("Profile details updated successfully.", "info");
+    } catch (err) {
+      console.error("Update tourist profile error:", err);
+      notify("Error updating profile: " + (err.message || "Unknown error"));
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
   const fetchData = async (silent = false) => {
+    if (silent && syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     if (!silent) setLoading(true);
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -338,8 +627,8 @@ export default function TouristDashboardPage() {
         return;
       }
 
+      userIdRef.current = session.user.id;
       setUser(session.user);
-      setNewEmail(session.user.email || "");
 
       const { data: userProfile } = await supabase
         .from("profiles")
@@ -367,34 +656,7 @@ export default function TouristDashboardPage() {
       }
 
       const userRegs = regsData || [];
-
-      setRegOverrides((prev) => {
-        if (!prev || Object.keys(prev).length === 0) return prev;
-        let changed = false;
-        const next = { ...prev };
-        userRegs.forEach((row) => {
-          const key = String(row.id);
-          const cached = next[key];
-          if (!cached) return;
-          const liveStatus = norm(row.registration_status);
-          const cachedStatus = norm(cached.registration_status);
-          if (
-            (cachedStatus === "resubmitted" || cachedStatus === "pending") &&
-            (liveStatus === "confirmed" || liveStatus === "rejected")
-          ) {
-            delete next[key];
-            changed = true;
-          }
-        });
-        if (changed) {
-          try {
-            window.localStorage.setItem(TOURIST_REG_OVERRIDE_KEY, JSON.stringify(next));
-          } catch (e) {}
-          return next;
-        }
-        return prev;
-      });
-
+      reconcileRegOverrides(userRegs);
       setRegistrations(userRegs);
 
       const eventIds = [...new Set(userRegs.map((r) => r.event_id))];
@@ -434,6 +696,7 @@ export default function TouristDashboardPage() {
     } catch (err) {
       console.error("Dashboard data load error:", err);
     } finally {
+      syncInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -443,18 +706,64 @@ export default function TouristDashboardPage() {
 
     const channel = supabase
       .channel("tourist-dashboard-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "tourism_programs" }, () => fetchData(true))
-      .on("postgres_changes", { event: "*", schema: "public", table: "event_registrations" }, () => fetchData(true))
+      .on("postgres_changes", { event: "*", schema: "public", table: "tourism_programs" }, (payload) => {
+        if (payload?.eventType === "UPDATE" && payload.new?.id != null) {
+          const updatedEvent = payload.new;
+          setEventsMap((prev) =>
+            prev[updatedEvent.id]
+              ? { ...prev, [updatedEvent.id]: { ...prev[updatedEvent.id], ...updatedEvent } }
+              : prev
+          );
+          setRawAllEvents((prev) =>
+            prev.map((ev) => (String(ev.id) === String(updatedEvent.id) ? { ...ev, ...updatedEvent } : ev))
+          );
+          setInterestedRaw((prev) =>
+            norm(updatedEvent.status) === "cancelled"
+              ? prev.filter((ev) => String(ev.id) !== String(updatedEvent.id))
+              : prev.map((ev) => (String(ev.id) === String(updatedEvent.id) ? { ...ev, ...updatedEvent } : ev))
+          );
+        }
+        fetchData(true);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "event_registrations" }, (payload) => {
+        const activeUserId = userIdRef.current;
+        if (payload?.eventType === "UPDATE" && payload.new?.id != null) {
+          const updatedRow = payload.new;
+          if (!activeUserId || String(updatedRow.user_id) === String(activeUserId)) {
+            reconcileRegOverrides([updatedRow]);
+            setRegistrations((prev) =>
+              prev.map((r) => (String(r.id) === String(updatedRow.id) ? { ...r, ...updatedRow } : r))
+            );
+          }
+        } else if (payload?.eventType === "DELETE" && payload.old?.id != null) {
+          const deletedId = String(payload.old.id);
+          clearRegOverride(deletedId);
+          setRegistrations((prev) => prev.filter((r) => String(r.id) !== deletedId));
+        }
+        fetchData(true);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "interested_events" }, () => fetchData(true))
       .subscribe();
+
+    const pollInterval = setInterval(() => {
+      if (document.visibilityState === "visible") fetchData(true);
+    }, 15000);
 
     const onVisible = () => {
       if (document.visibilityState === "visible") fetchData(true);
     };
+    const onFocus = () => fetchData(true);
+    const onOnline = () => fetchData(true);
     document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
 
     return () => {
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
       document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
     };
   }, []);
 
@@ -485,6 +794,7 @@ export default function TouristDashboardPage() {
 
       if (error) throw error;
 
+      clearRegOverride(registrationId);
       setRegistrations((prev) => prev.filter((r) => r.id !== registrationId));
       await fetchData(true);
     } catch (err) {
@@ -507,17 +817,19 @@ export default function TouristDashboardPage() {
       reschedule_choice: "continued",
       reschedule_responded_at: new Date().toISOString(),
     };
+    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, { choiceTag: "continued" });
     try {
-      const { error } = await supabase
-        .from("event_registrations")
-        .update(patch)
-        .eq("id", reg.id)
-        .eq("user_id", user.id);
+      const error = await updateRegistrationWithFallback(reg.id, user.id, [
+        patch,
+        { reschedule_choice: "continued" },
+        { rejection_reason: fallbackReason },
+      ]);
 
       if (error && !isMissingColumnError(error)) throw error;
       persistRegOverride(reg.id, patch);
       setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
       notify("Confirmed! You remain on the official attendee list for the new schedule.", "info");
+      await fetchData(true);
     } catch (err) {
       console.error("Continue rescheduled event error:", err);
       notify("Error saving your choice: " + (err.message || "Unknown error"));
@@ -528,6 +840,8 @@ export default function TouristDashboardPage() {
 
   const handleRequestRefund = async (reg) => {
     const event = eventsMap[reg.event_id] || {};
+    if (!event.is_paid) return;
+
     const actionMeta = parseEventActionMeta(event);
     const serialId = resolveRegistrationSerial(reg);
     const contactText = actionMeta.organizer_contact_info || event.organizer_name || "the event organizer";
@@ -547,17 +861,18 @@ export default function TouristDashboardPage() {
       refund_requested_at: nowIso,
       reschedule_choice: "refund_requested",
     };
+    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, {
+      refundTag: "requested",
+      choiceTag: "refund_requested",
+    });
 
     try {
-      const { error } = await supabase
-        .from("event_registrations")
-        .update({
-          refund_status: "Requested",
-          refund_requested_at: nowIso,
-          reschedule_choice: "refund_requested",
-        })
-        .eq("id", reg.id)
-        .eq("user_id", user.id);
+      const error = await updateRegistrationWithFallback(reg.id, user.id, [
+        patch,
+        { refund_status: "Requested", reschedule_choice: "refund_requested" },
+        { refund_status: "Requested" },
+        { rejection_reason: fallbackReason },
+      ]);
 
       if (error && !isMissingColumnError(error)) throw error;
 
@@ -567,9 +882,56 @@ export default function TouristDashboardPage() {
         `Refund request recorded. Contact ${contactText} with Serial ID ${serialId || "on your ticket"} to complete your refund.`,
         "info"
       );
+      await fetchData(true);
     } catch (err) {
       console.error("Request refund error:", err);
       notify("Error requesting refund: " + (err.message || "Unknown error"));
+    } finally {
+      setBusyScheduleChoiceId(null);
+    }
+  };
+
+  const handleConfirmRefundReceived = async (reg) => {
+    const event = eventsMap[reg.event_id] || {};
+    const serialId = resolveRegistrationSerial(reg);
+
+    const ok = await askConfirm({
+      title: "Confirm refund received?",
+      message: `Confirm that you have received your refund for "${event.event_name || "this event"}"${serialId ? ` (Serial ID: ${serialId})` : ""}?`,
+      confirmLabel: "Yes, I received my refund",
+    });
+    if (!ok) return;
+
+    setBusyScheduleChoiceId(reg.id);
+    const nowIso = new Date().toISOString();
+    const patch = {
+      tourist_refund_confirmed: true,
+      tourist_refund_confirmed_at: nowIso,
+      reschedule_choice: "refund_confirmed",
+    };
+    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, {
+      refundTag: "confirmed",
+      choiceTag: "refund_confirmed",
+    });
+
+    try {
+      const error = await updateRegistrationWithFallback(reg.id, user.id, [
+        patch,
+        { tourist_refund_confirmed: true, reschedule_choice: "refund_confirmed" },
+        { tourist_refund_confirmed: true },
+        { reschedule_choice: "refund_confirmed" },
+        { rejection_reason: fallbackReason },
+      ]);
+
+      if (error && !isMissingColumnError(error)) throw error;
+
+      persistRegOverride(reg.id, patch);
+      setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
+      notify("Refund receipt confirmed!", "info");
+      await fetchData(true);
+    } catch (err) {
+      console.error("Confirm refund received error:", err);
+      notify("Error confirming refund: " + (err.message || "Unknown error"));
     } finally {
       setBusyScheduleChoiceId(null);
     }
@@ -610,6 +972,7 @@ export default function TouristDashboardPage() {
       persistRegOverride(reg.id, patch);
       setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
       notify("Attendance check-in sent! The organizer can now confirm your presence.");
+      await fetchData(true);
     } catch (err) {
       console.error("Tourist check-in error:", err);
       notify("Error recording attendance check-in: " + (err.message || "Unknown error"));
@@ -642,6 +1005,7 @@ export default function TouristDashboardPage() {
       if (error && !isMissingColumnError(error)) throw error;
       persistRegOverride(reg.id, patch);
       setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
+      await fetchData(true);
     } catch (err) {
       console.error("Undo check-in error:", err);
       notify("Error updating attendance check-in: " + (err.message || "Unknown error"));
@@ -834,7 +1198,10 @@ export default function TouristDashboardPage() {
         name={profile?.full_name || "Tourist account"}
         subtitle={user?.email}
         activeKey={activeTab}
-        onNavigate={setActiveTab}
+        onNavigate={(nextKey) => {
+          setIsEditingProfile(false);
+          setActiveTab(nextKey);
+        }}
         nav={[
           { key: "my-events", label: "My events", icon: "ticket" },
           { key: "interested", label: "Interested events", icon: "calendar-check", badge: upcomingInterested.length, tone: "blue" },
@@ -885,6 +1252,9 @@ export default function TouristDashboardPage() {
                   const isOngoing = phase === "Ongoing";
                   const serialId = resolveRegistrationSerial(reg);
                   const refundState = resolveRefundState(reg);
+                  const touristConfirmedRefund = isTouristRefundConfirmed(reg);
+                  const rescheduleChoice = resolveRescheduleChoice(reg);
+                  const hasPaidOrRefund = Boolean(event.is_paid) || refundState !== "none";
                   const attendance = resolveAttendanceState(reg);
                   const actionMeta = parseEventActionMeta(event);
                   const duplicateMatches = duplicatesByEventId.get(String(reg.event_id)) || [];
@@ -893,6 +1263,7 @@ export default function TouristDashboardPage() {
                   const endDateVal = event.event_end_date || event.end_date;
                   const members = teamMembersOf(reg);
                   const isChoiceBusy = busyScheduleChoiceId === reg.id;
+                  const cleanRejectionNote = cleanRegRejectionReason(reg.rejection_reason);
 
                   return (
                     <div
@@ -936,7 +1307,9 @@ export default function TouristDashboardPage() {
                           <span
                             className={`px-2.5 py-1 text-[10px] font-black rounded-full uppercase ${
                               refundState === "refunded"
-                                ? "bg-stone-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200"
+                                ? touristConfirmedRefund
+                                  ? "bg-stone-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200"
+                                  : "bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300"
                                 : refundState === "requested"
                                 ? "bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300"
                                 : isResubmitted
@@ -949,7 +1322,9 @@ export default function TouristDashboardPage() {
                             }`}
                           >
                             {refundState === "refunded"
-                              ? "Refunded"
+                              ? touristConfirmedRefund
+                                ? "Refunded"
+                                : "Refund Ready to Confirm"
                               : refundState === "requested"
                               ? "Refund Requested"
                               : isResubmitted
@@ -963,7 +1338,7 @@ export default function TouristDashboardPage() {
                           <span className={`px-2.5 py-1 text-[10px] font-black rounded-full uppercase ${phaseBadge[phase]}`}>
                             {isOngoing ? "Happening now" : phase}
                           </span>
-                          {isRescheduled && reg.reschedule_choice === "continued" && refundState === "none" && (
+                          {isRescheduled && rescheduleChoice === "continued" && refundState === "none" && (
                             <span className="px-2.5 py-1 text-[10px] font-black rounded-full uppercase bg-sky-100 text-sky-900 dark:bg-sky-950/70 dark:text-sky-300">
                               Continuing with New Schedule
                             </span>
@@ -990,7 +1365,7 @@ export default function TouristDashboardPage() {
                             </div>
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[11px] text-stone-200 dark:text-slate-300 font-medium">
-                                {isCancelled || refundState !== "none"
+                                {(isCancelled || refundState !== "none") && hasPaidOrRefund
                                   ? "Present this Serial ID to the organizer for refund verification."
                                   : "Present this Serial ID at the venue for attendance verification."}
                               </span>
@@ -1011,11 +1386,17 @@ export default function TouristDashboardPage() {
                               <p className="text-[11px] font-black uppercase tracking-wider text-rose-800 dark:text-rose-300">
                                 Event Cancelled Notice
                               </p>
-                              {refundState === "refunded" ? (
-                                <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[10px] font-black uppercase">
-                                  Refund Completed
+                              {hasPaidOrRefund && refundState === "refunded" ? (
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                                    touristConfirmedRefund
+                                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300"
+                                      : "bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300"
+                                  }`}
+                                >
+                                  {touristConfirmedRefund ? "Refund Completed" : "Organizer Confirmed Refund"}
                                 </span>
-                              ) : refundState === "requested" ? (
+                              ) : hasPaidOrRefund && refundState === "requested" ? (
                                 <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 text-[10px] font-black uppercase">
                                   Refund Requested — Contact Organizer
                                 </span>
@@ -1032,12 +1413,12 @@ export default function TouristDashboardPage() {
                             </p>
                             <div className="bg-white/90 dark:bg-slate-900/90 border border-rose-200 dark:border-rose-900/60 rounded-lg p-3 space-y-1">
                               <p className="text-[10px] font-black uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                                Organizer Contact Details for Refunds & Inquiries
+                                {hasPaidOrRefund ? "Organizer Contact Details for Refunds & Inquiries" : "Organizer Contact Details for Inquiries"}
                               </p>
                               <p className="font-bold text-slate-900 dark:text-slate-100">
                                 {actionMeta.organizer_contact_info || event.organizer_name || "Contact the Municipal Tourism Office"}
                               </p>
-                              {serialId && (
+                              {serialId && hasPaidOrRefund && (
                                 <p className="text-[11px] text-slate-600 dark:text-slate-300">
                                   Reference your Serial ID <strong className="font-mono text-slate-900 dark:text-white">{serialId}</strong> when reaching out to claim your refund.
                                 </p>
@@ -1052,7 +1433,7 @@ export default function TouristDashboardPage() {
                               <p className="text-[11px] font-black uppercase tracking-wider text-amber-900 dark:text-amber-300">
                                 Event Rescheduled — Action Required
                               </p>
-                              {reg.reschedule_choice === "continued" && refundState === "none" && (
+                              {rescheduleChoice === "continued" && refundState === "none" && (
                                 <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[10px] font-black uppercase">
                                   You Confirmed Attendance
                                 </span>
@@ -1076,12 +1457,12 @@ export default function TouristDashboardPage() {
                             {actionMeta.organizer_contact_info && (
                               <div className="bg-white/90 dark:bg-slate-900/90 border border-amber-200 dark:border-amber-900/60 rounded-lg p-3 space-y-0.5">
                                 <p className="text-[10px] font-black uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                                  Organizer Contact Details (Refunds & Questions)
+                                  {hasPaidOrRefund ? "Organizer Contact Details (Refunds & Questions)" : "Organizer Contact Details (Questions)"}
                                 </p>
                                 <p className="font-bold text-slate-900 dark:text-slate-100">{actionMeta.organizer_contact_info}</p>
                               </div>
                             )}
-                            {refundState === "none" && reg.reschedule_choice !== "continued" && (
+                            {refundState === "none" && rescheduleChoice !== "continued" && (
                               <div className="flex flex-wrap items-center gap-2 pt-1">
                                 <button
                                   type="button"
@@ -1091,14 +1472,16 @@ export default function TouristDashboardPage() {
                                 >
                                   {isChoiceBusy ? "Saving..." : "Continue with New Schedule"}
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRequestRefund(reg)}
-                                  disabled={isChoiceBusy}
-                                  className="px-4 py-2 bg-rose-50/90 hover:bg-rose-100 disabled:opacity-60 text-rose-700 border border-rose-200/80 dark:bg-rose-950/50 dark:hover:bg-rose-950/80 dark:text-rose-300 dark:border-rose-800/70 rounded-xl font-bold text-[11px] uppercase transition-all"
-                                >
-                                  Request Refund
-                                </button>
+                                {Boolean(event.is_paid) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRequestRefund(reg)}
+                                    disabled={isChoiceBusy}
+                                    className="px-4 py-2 bg-rose-50/90 hover:bg-rose-100 disabled:opacity-60 text-rose-700 border border-rose-200/80 dark:bg-rose-950/50 dark:hover:bg-rose-950/80 dark:text-rose-300 dark:border-rose-800/70 rounded-xl font-bold text-[11px] uppercase transition-all"
+                                  >
+                                    Request Refund
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1176,11 +1559,13 @@ export default function TouristDashboardPage() {
                           </div>
                         )}
 
-                        {event.is_paid && (
+                        {hasPaidOrRefund && (
                           <div
                             className={`rounded-xl border p-3 text-xs space-y-1.5 ${
                               refundState === "refunded"
-                                ? "bg-stone-100 border-stone-300 text-slate-800 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200"
+                                ? touristConfirmedRefund
+                                  ? "bg-stone-100 border-stone-300 text-slate-800 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200"
+                                  : "bg-amber-50/80 border-amber-300 text-amber-950 dark:bg-amber-950/40 dark:border-amber-800/70 dark:text-amber-200"
                                 : refundState === "requested"
                                 ? "bg-amber-50/80 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800/70 dark:text-amber-200"
                                 : isPendingReview
@@ -1192,7 +1577,9 @@ export default function TouristDashboardPage() {
                           >
                             <p className="text-[10px] font-black uppercase tracking-wider">
                               {refundState === "refunded"
-                                ? "Refund confirmed by the organizer"
+                                ? touristConfirmedRefund
+                                  ? "Refund completed & confirmed"
+                                  : "Organizer confirmed your refund — please confirm receipt"
                                 : refundState === "requested"
                                 ? "Refund requested — awaiting organizer confirmation"
                                 : isResubmitted
@@ -1208,6 +1595,12 @@ export default function TouristDashboardPage() {
                               {reg.payment_reference ? ` | Ref: ${reg.payment_reference}` : ""}
                             </p>
 
+                            {refundState === "refunded" && !touristConfirmedRefund && (
+                              <p className="font-medium">
+                                The organizer has marked your refund as sent. Please verify that you have received the refunded amount and click <strong>Confirm Refund</strong>.
+                              </p>
+                            )}
+
                             {!isCancelled && isPendingReview && (
                               <p className="font-medium whitespace-pre-line">
                                 {(reg.payment_method || "").toLowerCase() === "online"
@@ -1222,7 +1615,7 @@ export default function TouristDashboardPage() {
                             )}
                             {st === "rejected" && (
                               <p className="font-medium">
-                                <strong>Reason:</strong> {reg.rejection_reason || "No reason was provided."} Please resubmit your registration.
+                                <strong>Reason:</strong> {cleanRejectionNote || "No reason was provided."} Please resubmit your registration.
                               </p>
                             )}
                           </div>
@@ -1232,7 +1625,7 @@ export default function TouristDashboardPage() {
                       <div className="flex flex-col justify-center items-stretch gap-2.5 min-w-[185px]">
                         {isCancelled ? (
                           <>
-                            {refundState === "none" && st === "confirmed" && (
+                            {Boolean(event.is_paid) && refundState === "none" && st === "confirmed" && (
                               <button
                                 type="button"
                                 onClick={() => handleRequestRefund(reg)}
@@ -1242,14 +1635,24 @@ export default function TouristDashboardPage() {
                                 {isChoiceBusy ? "Submitting..." : "Request Refund"}
                               </button>
                             )}
-                            {refundState === "requested" && (
+                            {hasPaidOrRefund && refundState === "requested" && (
                               <span className="w-full py-2.5 px-3 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 text-[11px] font-black rounded-xl uppercase text-center">
                                 Refund Requested
                               </span>
                             )}
-                            {refundState === "refunded" && (
+                            {hasPaidOrRefund && refundState === "refunded" && !touristConfirmedRefund && (
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmRefundReceived(reg)}
+                                disabled={isChoiceBusy}
+                                className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
+                              >
+                                {isChoiceBusy ? "Confirming..." : "Confirm Refund"}
+                              </button>
+                            )}
+                            {hasPaidOrRefund && refundState === "refunded" && touristConfirmedRefund && (
                               <span className="w-full py-2.5 px-3 bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[11px] font-black rounded-xl uppercase text-center">
-                                Refund Confirmed
+                                Refund Confirmed ✓
                               </span>
                             )}
                             <button
@@ -1266,13 +1669,33 @@ export default function TouristDashboardPage() {
                               Hide Notice
                             </button>
                           </>
+                        ) : hasPaidOrRefund && refundState === "refunded" ? (
+                          !touristConfirmedRefund ? (
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmRefundReceived(reg)}
+                              disabled={isChoiceBusy}
+                              className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
+                            >
+                              {isChoiceBusy ? "Confirming..." : "Confirm Refund"}
+                            </button>
+                          ) : (
+                            <span className="w-full py-2.5 px-3 bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[11px] font-black rounded-xl uppercase text-center">
+                              Refund Confirmed ✓
+                            </span>
+                          )
                         ) : phase === "Completed" ? (
                           <span className="w-full py-2.5 bg-stone-100 text-slate-500 border border-stone-200/80 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700 text-xs font-bold rounded-xl uppercase text-center shadow-sm">
                             Event completed
                           </span>
                         ) : (
                           <>
-                            {isRescheduled && refundState === "none" && reg.reschedule_choice !== "continued" && (
+                            {hasPaidOrRefund && refundState === "requested" && (
+                              <span className="w-full py-2.5 px-3 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 text-[11px] font-black rounded-xl uppercase text-center">
+                                Refund Requested
+                              </span>
+                            )}
+                            {isRescheduled && refundState === "none" && rescheduleChoice !== "continued" && (
                               <>
                                 <button
                                   type="button"
@@ -1282,17 +1705,19 @@ export default function TouristDashboardPage() {
                                 >
                                   {isChoiceBusy ? "Saving..." : "Continue Schedule"}
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRequestRefund(reg)}
-                                  disabled={isChoiceBusy}
-                                  className="w-full py-2.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
-                                >
-                                  Request Refund
-                                </button>
+                                {Boolean(event.is_paid) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRequestRefund(reg)}
+                                    disabled={isChoiceBusy}
+                                    className="w-full py-2.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
+                                  >
+                                    Request Refund
+                                  </button>
+                                )}
                               </>
                             )}
-                            {isRescheduled && refundState === "none" && reg.reschedule_choice === "continued" && (
+                            {Boolean(event.is_paid) && isRescheduled && refundState === "none" && rescheduleChoice === "continued" && (
                               <button
                                 type="button"
                                 onClick={() => handleRequestRefund(reg)}
@@ -1533,8 +1958,12 @@ export default function TouristDashboardPage() {
                     const isResubmitted = norm(reg.registration_status) === "resubmitted" || st === "resubmitted";
                     const serialId = resolveRegistrationSerial(reg);
                     const refundState = resolveRefundState(reg);
+                    const touristConfirmedRefund = isTouristRefundConfirmed(reg);
+                    const hasPaidOrRefund = Boolean(event.is_paid) || refundState !== "none";
                     const attendance = resolveAttendanceState(reg);
                     const actionMeta = parseEventActionMeta(event);
+                    const isChoiceBusy = busyScheduleChoiceId === reg.id;
+                    const cleanRejectionNote = cleanRegRejectionReason(reg.rejection_reason);
 
                     return (
                       <div
@@ -1575,19 +2004,25 @@ export default function TouristDashboardPage() {
                                   ? "Registration Notice"
                                   : "Event Update"}
                               </span>
-                              {serialId && (st === "confirmed" || isCancelled || isRescheduled) && (
+                              {serialId && (st === "confirmed" || isCancelled || isRescheduled || refundState !== "none") && (
                                 <span className="px-2 py-0.5 rounded-md bg-stone-800 text-stone-50 dark:bg-slate-800 dark:text-slate-200 dark:border dark:border-slate-700 font-mono text-[10px] font-bold">
                                   Serial: {serialId}
                                 </span>
                               )}
-                              {refundState === "requested" && (
+                              {hasPaidOrRefund && refundState === "requested" && (
                                 <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 text-[9px] font-black uppercase">
                                   Refund Requested
                                 </span>
                               )}
-                              {refundState === "refunded" && (
-                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[9px] font-black uppercase">
-                                  Refunded
+                              {hasPaidOrRefund && refundState === "refunded" && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                    touristConfirmedRefund
+                                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300"
+                                      : "bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300"
+                                  }`}
+                                >
+                                  {touristConfirmedRefund ? "Refunded" : "Confirm Refund in My Events"}
                                 </span>
                               )}
                             </div>
@@ -1595,10 +2030,16 @@ export default function TouristDashboardPage() {
                           </div>
                           <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
                             <span className="underline">{event.event_name || "Municipal Program"}</span>{" "}
-                            {isCancelled
-                              ? "has been cancelled. Use your Serial ID and the organizer contact details below to claim a refund."
+                            {hasPaidOrRefund && refundState === "refunded" && !touristConfirmedRefund
+                              ? "refund has been confirmed by the organizer. Click Confirm Refund once you have received it."
+                              : isCancelled
+                              ? hasPaidOrRefund
+                                ? "has been cancelled. Use your Serial ID and the organizer contact details below to claim a refund."
+                                : "has been cancelled by the organizer."
                               : isRescheduled
-                              ? `has been rescheduled to ${formatDate(event.event_date || event.date)}${formatTimeRange(event) ? ` (${formatTimeRange(event)})` : ""}. Open My Events to continue attending or request a refund.`
+                              ? hasPaidOrRefund
+                                ? `has been rescheduled to ${formatDate(event.event_date || event.date)}${formatTimeRange(event) ? ` (${formatTimeRange(event)})` : ""}. Open My Events to continue attending or request a refund.`
+                                : `has been rescheduled to ${formatDate(event.event_date || event.date)}${formatTimeRange(event) ? ` (${formatTimeRange(event)})` : ""}. Open My Events to confirm your attendance or cancel your registration.`
                               : isResubmitted
                               ? "resubmission was received. The organizer is checking your updated payment details."
                               : st === "pending"
@@ -1620,27 +2061,39 @@ export default function TouristDashboardPage() {
                           )}
                           {(isCancelled || isRescheduled) && actionMeta.organizer_contact_info && (
                             <p className="text-xs text-slate-800 dark:text-slate-200 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl p-3">
-                              <strong>Organizer Refund & Inquiry Contact:</strong> {actionMeta.organizer_contact_info}
+                              <strong>{hasPaidOrRefund ? "Organizer Refund & Inquiry Contact:" : "Organizer Inquiry Contact:"}</strong> {actionMeta.organizer_contact_info}
                             </p>
                           )}
-                          {st === "rejected" && reg.rejection_reason && (
+                          {st === "rejected" && cleanRejectionNote && (
                             <p className="text-xs text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 rounded-xl p-3 mt-1">
-                              <strong>Organizer note:</strong> {reg.rejection_reason}
+                              <strong>Organizer note:</strong> {cleanRejectionNote}
                             </p>
                           )}
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
                               Location: {event.venue || "TBA"} | {isRescheduled ? "New Date:" : "Scheduled Date:"} {formatDate(event.event_date || event.date)}
                             </p>
-                            {(isCancelled || isRescheduled) && (
-                              <button
-                                type="button"
-                                onClick={() => setActiveTab("my-events")}
-                                className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-lg text-[10px] font-bold uppercase transition-all"
-                              >
-                                Manage in My Events →
-                              </button>
-                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              {hasPaidOrRefund && refundState === "refunded" && !touristConfirmedRefund && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleConfirmRefundReceived(reg)}
+                                  disabled={isChoiceBusy}
+                                  className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-[10px] font-bold uppercase transition-all"
+                                >
+                                  {isChoiceBusy ? "Confirming..." : "Confirm Refund"}
+                                </button>
+                              )}
+                              {(isCancelled || isRescheduled || (hasPaidOrRefund && refundState === "refunded" && !touristConfirmedRefund)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveTab("my-events")}
+                                  className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-lg text-[10px] font-bold uppercase transition-all"
+                                >
+                                  Manage in My Events →
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
                         <button
@@ -1661,32 +2114,202 @@ export default function TouristDashboardPage() {
         {activeTab === "account" && (
           <div className="flex flex-col items-center justify-center min-h-[70vh] py-10">
             <div className="w-full max-w-xl bg-white dark:bg-slate-900 rounded-2xl border border-stone-200/90 dark:border-slate-800 shadow-xl overflow-hidden space-y-6">
-              <div className="flex items-center gap-4 p-6 border-b border-stone-200/80 dark:border-slate-800 bg-stone-800 dark:bg-slate-800 text-stone-50">
-                <div className="w-14 h-14 rounded-2xl bg-white/15 flex items-center justify-center text-xl font-black flex-shrink-0">
-                  {(profile?.full_name || user?.email || "T").trim().charAt(0).toUpperCase()}
+              <div className="flex items-center justify-between gap-4 p-6 border-b border-stone-200/80 dark:border-slate-800 bg-stone-800 dark:bg-slate-800 text-stone-50">
+                <div className="flex items-center gap-4 min-w-0">
+                  <div className="w-14 h-14 rounded-2xl bg-white/15 flex items-center justify-center text-xl font-black flex-shrink-0">
+                    {(profile?.full_name || user?.email || "T").trim().charAt(0).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-lg font-black truncate">{profile?.full_name || "Tourist Account"}</p>
+                    <p className="text-xs text-stone-300 dark:text-slate-300 truncate">{user?.email}</p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <p className="text-lg font-black truncate">{profile?.full_name || "Tourist Account"}</p>
-                  <p className="text-xs text-stone-300 dark:text-slate-300 truncate">{user?.email}</p>
-                </div>
+                {!isEditingProfile ? (
+                  <button
+                    type="button"
+                    onClick={startEditingProfile}
+                    className="px-3.5 py-2 bg-white/15 hover:bg-white/25 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all flex-shrink-0"
+                  >
+                    Edit Profile
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingProfile(false)}
+                    disabled={savingProfile}
+                    className="px-3.5 py-2 bg-white/15 hover:bg-white/25 disabled:opacity-60 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all flex-shrink-0"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
 
-              <div className="px-6 pb-6">
-                <dl className="divide-y divide-stone-100 dark:divide-slate-800 text-xs">
-                  {accountRows.map(([label, value]) => (
-                    <div key={label} className="grid grid-cols-3 gap-4 py-3.5">
-                      <dt className="font-bold text-slate-500 dark:text-slate-400">{label}</dt>
-                      <dd className="col-span-2 font-semibold text-slate-800 dark:text-slate-200 break-words">
-                        {value !== undefined && value !== null && value !== "" ? String(value) : <span className="text-slate-300 dark:text-slate-600">Not provided</span>}
-                      </dd>
-                    </div>
-                  ))}
-                  <div className="grid grid-cols-3 gap-4 py-3.5">
-                    <dt className="font-bold text-slate-500 dark:text-slate-400">Active registrations</dt>
-                    <dd className="col-span-2 font-semibold text-slate-800 dark:text-slate-200">{visibleRegistrations.length}</dd>
+              {isEditingProfile ? (
+                <form onSubmit={handleSaveProfile} className="px-6 pb-2 space-y-4 text-xs font-semibold">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                      Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. Juan Dela Cruz"
+                      value={editProfileForm.full_name}
+                      onChange={(e) => setEditProfileForm({ ...editProfileForm, full_name: e.target.value })}
+                      className="w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
+                    />
                   </div>
-                </dl>
-              </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Email Address
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditingProfile(false);
+                          setActiveTab("settings");
+                        }}
+                        className="text-[10px] font-bold text-sky-700 dark:text-sky-400 hover:underline"
+                      >
+                        Change in Account Settings →
+                      </button>
+                    </div>
+                    <input
+                      type="email"
+                      disabled
+                      value={user?.email || profile?.email || ""}
+                      className="w-full p-3 bg-stone-100 dark:bg-slate-800/80 border border-stone-200 dark:border-slate-700 rounded-xl font-bold text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Age *
+                      </label>
+                      <input
+                        type="number"
+                        required
+                        min="13"
+                        max="120"
+                        placeholder="e.g. 25"
+                        value={editProfileForm.age}
+                        onChange={(e) => setEditProfileForm({ ...editProfileForm, age: e.target.value })}
+                        className="w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Sex / Gender *
+                      </label>
+                      <select
+                        required
+                        value={editProfileForm.sex}
+                        onChange={(e) => setEditProfileForm({ ...editProfileForm, sex: e.target.value })}
+                        className={`w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-stone-400/30 ${
+                          editProfileForm.sex ? "text-slate-900 dark:text-slate-100" : "text-slate-400 dark:text-slate-500"
+                        }`}
+                      >
+                        <option value="" disabled>
+                          Select sex / gender
+                        </option>
+                        <option value="Male">Male</option>
+                        <option value="Female">Female</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Civil Status
+                      </label>
+                      <select
+                        value={editProfileForm.civil_status}
+                        onChange={(e) => setEditProfileForm({ ...editProfileForm, civil_status: e.target.value })}
+                        className={`w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-stone-400/30 ${
+                          editProfileForm.civil_status ? "text-slate-900 dark:text-slate-100" : "text-slate-400 dark:text-slate-500"
+                        }`}
+                      >
+                        <option value="">Select civil status</option>
+                        <option value="Single">Single</option>
+                        <option value="Married">Married</option>
+                        <option value="Widowed">Widowed</option>
+                        <option value="Separated">Separated</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Phone / Contact Number
+                      </label>
+                      <input
+                        type="tel"
+                        pattern="^(09|\+639)\d{9}$"
+                        maxLength={13}
+                        title="Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)"
+                        placeholder="09XXXXXXXXX"
+                        value={editProfileForm.contact_number}
+                        onChange={(e) =>
+                          setEditProfileForm({ ...editProfileForm, contact_number: normalizePhoneInput(e.target.value) })
+                        }
+                        className="w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Home Address
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Daet, Camarines Norte"
+                        value={editProfileForm.address}
+                        onChange={(e) => setEditProfileForm({ ...editProfileForm, address: e.target.value })}
+                        className="w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-2">
+                    <button
+                      type="submit"
+                      disabled={savingProfile}
+                      className="flex-1 py-3 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 rounded-xl font-black uppercase tracking-wider shadow-sm transition-all"
+                    >
+                      {savingProfile ? "Saving Changes..." : "Save Profile"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingProfile}
+                      onClick={() => setIsEditingProfile(false)}
+                      className="px-5 py-3 bg-stone-100 hover:bg-stone-200 text-slate-700 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 disabled:opacity-60 rounded-xl font-bold uppercase tracking-wider transition-all"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="px-6 pb-2">
+                  <dl className="divide-y divide-stone-100 dark:divide-slate-800 text-xs">
+                    {accountRows.map(([label, value]) => (
+                      <div key={label} className="grid grid-cols-3 gap-4 py-3.5">
+                        <dt className="font-bold text-slate-500 dark:text-slate-400">{label}</dt>
+                        <dd className="col-span-2 font-semibold text-slate-800 dark:text-slate-200 break-words">
+                          {value !== undefined && value !== null && value !== "" ? String(value) : <span className="text-slate-300 dark:text-slate-600">Not provided</span>}
+                        </dd>
+                      </div>
+                    ))}
+                    <div className="grid grid-cols-3 gap-4 py-3.5">
+                      <dt className="font-bold text-slate-500 dark:text-slate-400">Active registrations</dt>
+                      <dd className="col-span-2 font-semibold text-slate-800 dark:text-slate-200">{visibleRegistrations.length}</dd>
+                    </div>
+                  </dl>
+                </div>
+              )}
 
               <div className="px-6 pb-6 flex justify-center">
                 <BackButton />
@@ -1697,44 +2320,15 @@ export default function TouristDashboardPage() {
 
         {activeTab === "settings" && (
           <div className="flex flex-col items-center justify-center min-h-[70vh] py-10">
-            <div className="w-full max-w-md bg-white dark:bg-slate-900 p-8 rounded-2xl border border-stone-200/90 dark:border-slate-800 shadow-xl space-y-6 text-xs font-semibold">
-              <div className="text-center border-b border-stone-100 dark:border-slate-800 pb-4 relative">
-                <h1 className="text-xl font-black text-slate-900 dark:text-slate-100 uppercase tracking-tight">Account Settings</h1>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold mt-1 uppercase tracking-widest">Update password and security</p>
-              </div>
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-1.5 font-bold uppercase tracking-wider text-center">ACCOUNT EMAIL</label>
-                  <input type="email" disabled value={newEmail} className="w-full p-3.5 bg-stone-100 dark:bg-slate-800/80 border border-stone-200 dark:border-slate-700 rounded-xl font-bold text-slate-600 dark:text-slate-400 text-center cursor-not-allowed" />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-1.5 font-bold uppercase tracking-wider text-center">NEW PASSWORD</label>
-                  <input
-                    type="password"
-                    placeholder="••••••••"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 text-center transition-all"
-                  />
-                </div>
-                <button
-                  onClick={async () => {
-                    if (!newPassword) return notify("Please enter a new password first.");
-                    const { error } = await supabase.auth.updateUser({ password: newPassword });
-                    if (error) {
-                      notify("Error updating password: " + error.message);
-                    } else {
-                      setNewPassword("");
-                      setPwSaved(true);
-                      setTimeout(() => setPwSaved(false), 2000);
-                    }
-                  }}
-                  className="w-full py-3.5 mt-2 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-xl font-black uppercase tracking-wider shadow-md hover:shadow-lg transition-all"
-                >
-                  {pwSaved ? "Saved ✓" : "Save Account Settings"}
-                </button>
-              </div>
-              <div className="pt-2 flex justify-center">
+            <div className="w-full max-w-xl space-y-6">
+              <AccountSecurityCard
+                user={user}
+                onEmailUpdated={(updatedEmail) => {
+                  setUser((prev) => (prev ? { ...prev, email: updatedEmail } : prev));
+                  setProfile((prev) => (prev ? { ...prev, email: updatedEmail } : prev));
+                }}
+              />
+              <div className="flex justify-center">
                 <BackButton />
               </div>
             </div>
@@ -1870,6 +2464,7 @@ export default function TouristDashboardPage() {
       {resubmitReg && (() => {
         const event = eventsMap[resubmitReg.event_id] || {};
         const paymentMeta = parseOrganizerPaymentDetails(event);
+        const cleanModalRejection = cleanRegRejectionReason(resubmitReg.rejection_reason);
         const methodOptions = [
           { value: "cash", label: "Cash" },
           ...(paymentMeta.hasBank ? [{ value: "bank", label: "Bank Payment" }] : []),
@@ -1886,9 +2481,9 @@ export default function TouristDashboardPage() {
                   Resubmit Registration
                 </span>
                 <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2">{event.event_name || "Event"}</h2>
-                {resubmitReg.rejection_reason && (
+                {cleanModalRejection && (
                   <p className="mt-2 text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 rounded-xl p-3 font-medium">
-                    <strong>Organizer note:</strong> {resubmitReg.rejection_reason}
+                    <strong>Organizer note:</strong> {cleanModalRejection}
                   </p>
                 )}
               </div>

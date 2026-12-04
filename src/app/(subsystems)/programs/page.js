@@ -27,6 +27,8 @@ const DEFAULT_EVENT_IMAGE =
   "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=800&q=80";
 
 const PUBLIC_STATUSES = ["approved", "upcoming", "ongoing", "completed", "cancellation requested", "rescheduled"];
+const PH_MOBILE_REGEX = /^09\d{9}$/;
+const sanitizePhoneInput = (value) => String(value ?? "").replace(/\D/g, "").slice(0, 11);
 const norm = (s) => (typeof s === "string" || typeof s === "number" ? String(s).trim().toLowerCase() : "");
 
 const readCachedRole = (userId) => {
@@ -774,6 +776,13 @@ export default function ProgramsPage() {
         return;
       }
 
+      const cleanLeaderPhone = sanitizePhoneInput(regForm.phoneNumber);
+      if (!PH_MOBILE_REGEX.test(cleanLeaderPhone)) {
+        notify("Please enter a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).", "info");
+        setSubmittingReg(false);
+        return;
+      }
+
       const isGroup = regTypeOf(participatingEvent) === "group";
       let teamPayload = {};
       if (isGroup) {
@@ -789,6 +798,12 @@ export default function ProgramsPage() {
             setSubmittingReg(false);
             return;
           }
+          const cleanMemberPhone = sanitizePhoneInput(m.phoneNumber);
+          if (cleanMemberPhone && !PH_MOBILE_REGEX.test(cleanMemberPhone)) {
+            notify(`Member ${i + 2}'s phone number must be a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).`, "info");
+            setSubmittingReg(false);
+            return;
+          }
         }
 
         teamPayload = {
@@ -801,7 +816,7 @@ export default function ProgramsPage() {
               age: parseInt(regForm.age, 10),
               civil_status: regForm.civilStatus,
               home_address: regForm.homeAddress.trim(),
-              phone_number: regForm.phoneNumber.trim(),
+              phone_number: cleanLeaderPhone,
               email: regForm.email.trim(),
             },
             ...teamMembers.map((m) => ({
@@ -810,7 +825,7 @@ export default function ProgramsPage() {
               gender: m.gender,
               age: parseInt(m.age, 10),
               home_address: m.homeAddress.trim(),
-              phone_number: m.phoneNumber.trim() || null,
+              phone_number: sanitizePhoneInput(m.phoneNumber) || null,
             })),
           ],
         };
@@ -831,7 +846,7 @@ export default function ProgramsPage() {
         age: parseInt(regForm.age, 10),
         civil_status: regForm.civilStatus,
         home_address: regForm.homeAddress.trim(),
-        phone_number: regForm.phoneNumber.trim(),
+        phone_number: cleanLeaderPhone,
         email: regForm.email.trim(),
         registration_status: paid ? "Pending" : "Confirmed",
         payment_method: paid ? method : null,
@@ -1242,7 +1257,7 @@ export default function ProgramsPage() {
                           onClick={(e) => toggleInterest(e, item.id)}
                           className={`absolute bottom-3 left-3 px-3 py-1 rounded-full text-xs font-bold shadow-lg transition-all z-20 ${
                             isInterested
-                              ? "bg-rose-600 text-white"
+                              ? "bg-emerald-100 hover:bg-emerald-200/80 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/90 dark:hover:bg-emerald-900/90 dark:text-emerald-300 dark:border-emerald-800/60"
                               : "bg-white/95 dark:bg-slate-900/95 text-slate-700 dark:text-slate-200 border border-slate-200/70 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800"
                           }`}
                           title="Mark as Interested (receive 1-day reminder)"
@@ -1316,7 +1331,7 @@ export default function ProgramsPage() {
                             phase === "Completed"
                               ? "bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-500"
                               : isInterested
-                              ? "bg-rose-600 hover:bg-rose-500 text-white"
+                              ? "bg-emerald-100 hover:bg-emerald-200/80 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/60 dark:text-emerald-300 dark:border-emerald-800/60"
                               : "bg-blue-900 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
                           }`}
                         >
@@ -1494,7 +1509,7 @@ export default function ProgramsPage() {
                           getPhase(viewingDetailsEvent.status) === "Completed"
                             ? "bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-500"
                             : interestedEvents.includes(String(viewingDetailsEvent.id))
-                            ? "bg-rose-600 hover:bg-rose-500 text-white"
+                            ? "bg-emerald-100 hover:bg-emerald-200/80 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/60 dark:text-emerald-300 dark:border-emerald-800/60"
                             : "bg-blue-900 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
                         }`}
                       >
@@ -1658,12 +1673,21 @@ export default function ProgramsPage() {
                     <label className="block text-slate-600 dark:text-slate-400 mb-1">PHONE NUMBER *</label>
                     <input
                       type="tel"
+                      inputMode="numeric"
+                      pattern="09[0-9]{9}"
+                      minLength={11}
+                      maxLength={11}
                       required
                       placeholder="09XXXXXXXXX"
                       value={regForm.phoneNumber}
-                      onChange={(e) => setRegForm({ ...regForm, phoneNumber: e.target.value })}
+                      onChange={(e) => setRegForm({ ...regForm, phoneNumber: sanitizePhoneInput(e.target.value) })}
                       className="w-full p-3 bg-slate-50 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-900/30 dark:focus:ring-blue-500/40 focus:border-blue-900 dark:focus:border-blue-500"
                     />
+                    {regForm.phoneNumber.length > 0 && !PH_MOBILE_REGEX.test(regForm.phoneNumber) && (
+                      <p className="mt-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
+                        Enter 11 digits starting with 09 ({regForm.phoneNumber.length}/11)
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-slate-600 dark:text-slate-400 mb-1">EMAIL ADDRESS *</label>
@@ -1712,7 +1736,22 @@ export default function ProgramsPage() {
                         </div>
                         <div>
                           <label className="block text-slate-600 dark:text-slate-400 mb-1">PHONE NUMBER (optional)</label>
-                          <input type="tel" placeholder="09XXXXXXXXX" value={m.phoneNumber} onChange={(e) => updateMember(i, { phoneNumber: e.target.value })} className="w-full p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-900/30 dark:focus:ring-blue-500/40" />
+                          <input
+                            type="tel"
+                            inputMode="numeric"
+                            pattern="09[0-9]{9}"
+                            minLength={11}
+                            maxLength={11}
+                            placeholder="09XXXXXXXXX"
+                            value={m.phoneNumber}
+                            onChange={(e) => updateMember(i, { phoneNumber: sanitizePhoneInput(e.target.value) })}
+                            className="w-full p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-900/30 dark:focus:ring-blue-500/40"
+                          />
+                          {m.phoneNumber.length > 0 && !PH_MOBILE_REGEX.test(m.phoneNumber) && (
+                            <p className="mt-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
+                              Enter 11 digits starting with 09 ({m.phoneNumber.length}/11)
+                            </p>
+                          )}
                         </div>
                       </div>
                     ))}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import ImageLightbox from "@/components/ui/ImageLightbox";
@@ -12,6 +12,7 @@ import { ImageCarousel } from "@/components/ui/ImageCarousel";
 import { uploadAttachments, validateFiles, peso, regState, getImageList } from "@/lib/eventHelpers";
 import { withLiveStatus, useNow, formatTime, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TeamDetails from "@/components/ui/TeamDetails";
+import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
 
 const OFFICIAL_ADMIN_EMAIL = "admin.daet@gmail.com";
 
@@ -33,7 +34,7 @@ const EVENT_FILTERS = [
 ];
 
 const getFallbackImage = (width = 300) =>
-  `https://images.unsplash.com/photo-1540575467063-178a50c2df87?auto=format&fit=crop&w=${width}&q=80`;
+  `https://images.unsplash.com/photo-1540575467063-178a00c2df87?auto=format&fit=crop&w=${width}&q=80`;
 
 const handleImageFallback = (e, width = 300) => {
   e.currentTarget.onerror = null;
@@ -376,8 +377,6 @@ function ModalBackdrop({ maxWidth = "max-w-3xl", padding = "p-8", children }) {
 export default function UnifiedAdminDashboard() {
   const router = useRouter();
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
-  const [pwSaved, setPwSaved] = useState(false);
-  const [savingPassword, setSavingPassword] = useState(false);
 
   const [activeTab, setActiveTab] = useState("overview");
   const [userManagementSubTab, setUserManagementSubTab] = useState("tourists");
@@ -421,8 +420,9 @@ export default function UnifiedAdminDashboard() {
   const [viewerSrc, setViewerSrc] = useState(null);
   const [eventStatusFilter, setEventStatusFilter] = useState("All");
 
+  const [adminUser, setAdminUser] = useState(null);
   const [adminEmail, setAdminEmail] = useState("");
-  const [adminPassword, setNewPassword] = useState("");
+  const activeAdminEmailRef = useRef("");
 
   const fetchData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -434,20 +434,52 @@ export default function UnifiedAdminDashboard() {
         return;
       }
 
+      const { data: { user: liveUser }, error: liveUserError } = await supabase.auth.getUser();
+      if (liveUserError?.status === 401 || liveUserError?.status === 403 || (!liveUserError && !liveUser)) {
+        try {
+          await supabase.auth.signOut({ scope: "local" });
+        } catch (e) {}
+        router.push("/login");
+        return;
+      }
+
+      const effectiveUser = liveUser || session.user;
+
       const { data: userProfile, error: profileError } = await supabase
         .from("profiles")
-        .select("role")
-        .eq("id", session.user.id)
+        .select("role, email")
+        .eq("id", effectiveUser.id)
         .single();
 
-      const userEmail = (session.user.email || "").toLowerCase();
+      const liveEmail = effectiveUser.email || "";
+      const userEmail = liveEmail.toLowerCase();
       if (profileError || (userProfile?.role !== "admin" && userEmail !== OFFICIAL_ADMIN_EMAIL.toLowerCase())) {
         alert("Access Denied: This portal is restricted to official system administrators only.");
         router.push("/organizer/dashboard");
         return;
       }
 
-      setAdminEmail(session.user.email || "");
+      if (liveEmail && userProfile?.email !== liveEmail) {
+        await supabase.from("profiles").update({ email: liveEmail }).eq("id", effectiveUser.id);
+      }
+
+      if (
+        activeAdminEmailRef.current &&
+        liveEmail &&
+        activeAdminEmailRef.current.toLowerCase() !== liveEmail.toLowerCase()
+      ) {
+        try {
+          await supabase.auth.signOut({ scope: "local" });
+        } catch (e) {}
+        router.push("/login");
+        return;
+      }
+
+      if (liveEmail) {
+        activeAdminEmailRef.current = liveEmail;
+      }
+      setAdminUser(effectiveUser);
+      setAdminEmail(liveEmail);
 
       const [
         { data: profilesData, error: profilesErr },
@@ -485,16 +517,42 @@ export default function UnifiedAdminDashboard() {
       .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => fetchData(true))
       .subscribe();
 
+    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (event === "SIGNED_OUT" || !session?.user) {
+        router.push("/login");
+        return;
+      }
+      setAdminUser(session.user);
+      const latestEmail = session.user.email || "";
+      setAdminEmail((prevEmail) => {
+        if (prevEmail && latestEmail && prevEmail.toLowerCase() !== latestEmail.toLowerCase()) {
+          supabase
+            .from("profiles")
+            .update({ email: latestEmail })
+            .eq("id", session.user.id)
+            .then(() => {
+              supabase.auth.signOut({ scope: "local" }).finally(() => {
+                router.push("/login");
+              });
+            });
+        }
+        return latestEmail;
+      });
+    });
+
     const onVisible = () => {
       if (document.visibilityState === "visible") fetchData(true);
     };
+    window.addEventListener("focus", onVisible);
     document.addEventListener("visibilitychange", onVisible);
 
     return () => {
       supabase.removeChannel(channel);
+      authListener?.subscription?.unsubscribe();
+      window.removeEventListener("focus", onVisible);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [fetchData]);
+  }, [fetchData, router]);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -2176,57 +2234,36 @@ export default function UnifiedAdminDashboard() {
         )}
 
         {!loading && activeTab === "admin-settings" && (
-          <div className="flex flex-col items-center justify-center min-h-[70vh] py-10">
-            <div className="w-full max-w-md bg-white dark:bg-slate-900 p-8 rounded-2xl border border-stone-200 dark:border-slate-800 shadow-xl space-y-6">
-              <div className="text-center border-b border-stone-200/80 dark:border-slate-800 pb-4 relative">
-                <button onClick={() => setActiveTab("overview")} className="absolute left-0 top-1 text-stone-400 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 transition-colors" aria-label="Back">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
-                </button>
-                <h1 className="text-xl font-black !text-slate-900 dark:!text-white uppercase tracking-tight">Admin Profile</h1>
-                <p className="text-[11px] text-stone-500 dark:text-slate-400 font-semibold mt-1 uppercase tracking-widest">Municipal Tourism Office Settings</p>
+          <div className="space-y-6">
+            <div className="flex flex-wrap justify-between items-center gap-3 dash-pagehead">
+              <div>
+                <h1 className="text-xl font-black !text-slate-900 dark:!text-white uppercase tracking-tight">Admin Profile & Security</h1>
+                <p className="text-xs text-stone-500 dark:text-slate-400 font-semibold mt-0.5">Municipal Tourism Office account credentials, password policy, and active sessions.</p>
               </div>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!adminPassword) return notify("Please enter a new password first.");
-                  setSavingPassword(true);
-                  try {
-                    const { error } = await supabase.auth.updateUser({ password: adminPassword });
-                    if (error) {
-                      notify("Error updating password: " + error.message);
-                    } else {
-                      setNewPassword("");
-                      setPwSaved(true);
-                      setTimeout(() => setPwSaved(false), 2000);
-                    }
-                  } finally {
-                    setSavingPassword(false);
-                  }
-                }}
-                className="space-y-5 text-xs font-semibold"
+              <button
+                onClick={() => setActiveTab("overview")}
+                className="px-4 py-2 bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-bold rounded-xl transition-all"
               >
-                <div>
-                  <label className="block text-[10px] text-stone-500 dark:text-slate-400 mb-1.5 font-bold uppercase tracking-wider text-center">OFFICIAL ADMIN EMAIL</label>
-                  <input type="email" disabled value={adminEmail} className="w-full p-3.5 bg-stone-100 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl font-bold text-slate-700 dark:text-slate-300 text-center cursor-not-allowed" />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-stone-500 dark:text-slate-400 mb-1.5 font-bold uppercase tracking-wider text-center">UPDATE PASSWORD</label>
-                  <input
-                    type="password"
-                    placeholder="••••••••"
-                    value={adminPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    className="w-full p-3.5 bg-stone-50 dark:bg-slate-800/70 border border-stone-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-stone-800 dark:focus:ring-stone-200 focus:bg-white dark:focus:bg-slate-800 text-slate-800 dark:text-slate-100 text-center transition-all"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={savingPassword}
-                  className="w-full py-3.5 mt-2 bg-stone-900 hover:bg-stone-800 disabled:opacity-60 text-stone-50 dark:bg-stone-100 dark:hover:bg-white dark:text-stone-900 rounded-xl font-black uppercase tracking-wider shadow-md hover:shadow-lg transition-all"
-                >
-                  {savingPassword ? "Saving..." : pwSaved ? "Saved ✓" : "Save Admin Settings"}
-                </button>
-              </form>
+                ← Back to Overview
+              </button>
+            </div>
+
+            <div className="flex justify-center py-2">
+              <div className="w-full max-w-lg">
+                <AccountSecurityCard
+                  user={adminUser}
+                  email={adminEmail}
+                  emailLabel="Official Admin Email"
+                  submitLabel="Save Admin Settings"
+                  allowEmailChange={true}
+                  onUserUpdated={(updatedUser) => {
+                    setAdminUser(updatedUser);
+                    if (updatedUser?.email) {
+                      setAdminEmail(updatedUser.email);
+                    }
+                  }}
+                />
+              </div>
             </div>
           </div>
         )}

@@ -8,7 +8,7 @@ import { useFeedback } from "@/components/ui/Feedback";
 
 const audiences = [
   {
-    title: "Event organizers",
+    title: "Event Organizers",
     text: "Submit event proposals, provide the necessary event details and track the status of every submission.",
     cta: "Submit an event proposal",
     href: "/programs/submit",

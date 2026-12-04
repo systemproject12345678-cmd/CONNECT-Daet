@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -13,6 +13,7 @@ import { uploadAttachments, validateFiles, peso, regState, getImageList } from "
 import { withLiveStatus, useNow, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TimePicker from "@/components/ui/TimePicker";
 import EventCalendar from "@/components/ui/EventCalendar";
+import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
 
 const EVENT_THUMB =
   "relative w-full md:w-56 h-44 md:h-40 flex-shrink-0 self-start rounded-2xl overflow-hidden bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 group";
@@ -105,33 +106,125 @@ const isResubmittedReg = (r) => {
   return raw === "resubmitted" || norm(regState(r)) === "resubmitted";
 };
 
-const resolveRegistrationSerial = (r) => {
+const isCancelledReg = (r) => {
+  if (!r) return false;
+  const raw = norm(r.registration_status);
+  const st = norm(regState(r));
+  return raw === "cancelled" || raw === "canceled" || st === "cancelled" || st === "canceled";
+};
+
+const cleanRegRejectionReason = (raw) => {
+  if (!raw) return "";
+  return String(raw)
+    .replace(/\[REFUND:\s*[^\]]+\]/gi, "")
+    .replace(/\[RESCHEDULE_CHOICE:\s*[^\]]+\]/gi, "")
+    .trim();
+};
+
+const parseRegSyncMeta = (r) => {
+  const raw = String(r?.rejection_reason || "");
+  const refundMatch = raw.match(/\[REFUND:\s*([^\]]+)\]/i);
+  const choiceMatch = raw.match(/\[RESCHEDULE_CHOICE:\s*([^\]]+)\]/i);
+  return {
+    refundTag: refundMatch ? norm(refundMatch[1]) : "",
+    choiceTag: choiceMatch ? norm(choiceMatch[1]) : "",
+  };
+};
+
+const buildFallbackSyncReason = (existingReason, { refundTag, choiceTag } = {}) => {
+  const base = cleanRegRejectionReason(existingReason);
+  const existingMeta = parseRegSyncMeta({ rejection_reason: existingReason });
+  const nextRefund = refundTag !== undefined ? refundTag : existingMeta.refundTag;
+  const nextChoice = choiceTag !== undefined ? choiceTag : existingMeta.choiceTag;
+  const tags = [];
+  if (nextRefund) tags.push(`[REFUND:${nextRefund.toUpperCase()}]`);
+  if (nextChoice) tags.push(`[RESCHEDULE_CHOICE:${nextChoice}]`);
+  const merged = [base, ...tags].filter(Boolean).join(" ").trim();
+  return merged || null;
+};
+
+const resolveRescheduleChoice = (r) => {
   if (!r) return "";
-  if (r.serial_id) return String(r.serial_id).trim().toUpperCase();
-  if (r.ticket_serial) return String(r.ticket_serial).trim().toUpperCase();
-  if (r.serial_number) return String(r.serial_number).trim().toUpperCase();
-  if ((regState(r) === "confirmed" || norm(r.refund_status) === "refunded") && r.id != null) {
-    const evPart = String(r.event_id || "0").replace(/[^a-zA-Z0-9]/g, "").slice(0, 4).toUpperCase() || "EV";
-    const idPart = String(r.id).replace(/[^a-zA-Z0-9]/g, "").slice(-6).toUpperCase().padStart(6, "0");
-    return `DAET-${evPart}-${idPart}`;
-  }
-  return "";
+  if (r.reschedule_choice) return norm(r.reschedule_choice);
+  return parseRegSyncMeta(r).choiceTag;
+};
+
+const isTouristRefundConfirmed = (r) => {
+  if (!r) return false;
+  const meta = parseRegSyncMeta(r);
+  const choice = resolveRescheduleChoice(r);
+  return (
+    r.tourist_refund_confirmed === true ||
+    norm(r.tourist_refund_confirmed) === "true" ||
+    Boolean(r.tourist_refund_confirmed_at) ||
+    choice === "refund_confirmed" ||
+    meta.refundTag === "confirmed" ||
+    meta.refundTag === "tourist_confirmed"
+  );
 };
 
 const resolveRefundState = (r) => {
   if (!r) return "none";
   const raw = norm(r.refund_status);
   const regRaw = norm(r.registration_status);
-  if (raw === "refunded" || regRaw === "refunded" || r.refund_confirmed === true || Boolean(r.refunded_at)) {
+  const meta = parseRegSyncMeta(r);
+  const choice = resolveRescheduleChoice(r);
+  if (
+    raw === "refunded" ||
+    raw === "approved" ||
+    raw === "refund approved" ||
+    raw === "refund_approved" ||
+    raw === "confirmed" ||
+    raw === "refund confirmed" ||
+    raw === "refund_confirmed" ||
+    raw === "completed" ||
+    raw === "processed" ||
+    raw === "sent" ||
+    regRaw === "refunded" ||
+    regRaw === "refund approved" ||
+    meta.refundTag === "refunded" ||
+    meta.refundTag === "approved" ||
+    meta.refundTag === "confirmed" ||
+    meta.refundTag === "tourist_confirmed" ||
+    r.refund_confirmed === true ||
+    norm(r.refund_confirmed) === "true" ||
+    r.organizer_refund_confirmed === true ||
+    norm(r.organizer_refund_confirmed) === "true" ||
+    Boolean(r.refunded_at) ||
+    Boolean(r.refund_approved_at) ||
+    isTouristRefundConfirmed(r)
+  ) {
     return "refunded";
   }
-  if (raw === "requested" || raw === "refund requested" || regRaw === "refund requested") {
+  if (
+    raw === "requested" ||
+    raw === "refund requested" ||
+    raw === "refund_requested" ||
+    raw === "pending" ||
+    raw === "pending refund" ||
+    regRaw === "refund requested" ||
+    meta.refundTag === "requested" ||
+    choice === "refund_requested"
+  ) {
     return "requested";
   }
   if (raw === "declined" || raw === "rejected") {
     return "declined";
   }
   return "none";
+};
+
+const resolveRegistrationSerial = (r) => {
+  if (!r) return "";
+  if (r.serial_id) return String(r.serial_id).trim().toUpperCase();
+  if (r.ticket_serial) return String(r.ticket_serial).trim().toUpperCase();
+  if (r.serial_number) return String(r.serial_number).trim().toUpperCase();
+  if ((regState(r) === "confirmed" || resolveRefundState(r) !== "none") && r.id != null) {
+    const evPart = String(r.event_id || "0").replace(/[^a-zA-Z0-9]/g, "").slice(0, 4).toUpperCase() || "EV";
+    const idPart = String(r.id).replace(/[^a-zA-Z0-9]/g, "").slice(-6).toUpperCase().padStart(6, "0");
+    return `DAET-${evPart}-${idPart}`;
+  }
+  return "";
 };
 
 const resolveAttendanceState = (r) => {
@@ -181,6 +274,39 @@ const isMissingColumnError = (err) => {
   const code = String(err?.code || "");
   return code === "PGRST204" || msg.includes("column") || msg.includes("schema cache");
 };
+
+const withTimeout = (promiseLike, ms, message) => {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message || "Request timed out. Please try again.")), ms);
+  });
+  return Promise.race([Promise.resolve(promiseLike), timeoutPromise]).finally(() => clearTimeout(timer));
+};
+
+const fileToOptimizedDataUrl = (file, maxDim = 1400, quality = 0.85) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(reader.result);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = () => resolve(reader.result);
+      img.src = reader.result;
+    };
+    reader.onerror = () => reject(new Error("Could not read selected image file."));
+    reader.readAsDataURL(file);
+  });
 
 const getImageUrl = (urlField) => {
   if (!urlField) return "";
@@ -321,7 +447,6 @@ function TeamDetails({ registration, onPreview }) {
 export default function OrganizerDashboardPage() {
   const router = useRouter();
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
-  const [pwSaved, setPwSaved] = useState(false);
 
   const [activeTab, setActiveTab] = useState("overview");
 
@@ -341,6 +466,14 @@ export default function OrganizerDashboardPage() {
     }
   });
   const now = useNow(30000);
+  const syncInFlightRef = useRef(false);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const events = useMemo(
     () =>
       rawEvents.map((e) => {
@@ -418,8 +551,19 @@ export default function OrganizerDashboardPage() {
   const [rejectRegReason, setRejectRegReason] = useState("");
   const [busyRegId, setBusyRegId] = useState(null);
 
-  const [newEmail, setNewEmail] = useState("");
-  const [newPassword, setNewPassword] = useState("");
+  const [isEditingProfile, setIsEditingProfile] = useState(false);
+  const [profileForm, setProfileForm] = useState({
+    organization: "",
+    organizer_full_name: "",
+    contact_number: "",
+    org_type: "",
+    address: "",
+  });
+  const [validIdFile, setValidIdFile] = useState(null);
+  const [validIdPreview, setValidIdPreview] = useState("");
+  const [logoFile, setLogoFile] = useState(null);
+  const [logoPreview, setLogoPreview] = useState("");
+  const [profileSaving, setProfileSaving] = useState(false);
 
   const [dismissedNotifs, setDismissedNotifs] = useState([]);
 
@@ -441,6 +585,57 @@ export default function OrganizerDashboardPage() {
     });
   };
 
+  const reconcileRegOverrides = (rows) => {
+    setRegOverrides((prev) => {
+      if (!prev || Object.keys(prev).length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      rows.forEach((row) => {
+        const key = String(row.id);
+        const cached = next[key];
+        if (!cached) return;
+
+        const updated = { ...cached };
+        let entryChanged = false;
+
+        const liveStatus = norm(row.registration_status);
+        const cachedStatus = norm(updated.registration_status);
+        if (cachedStatus === "rejected" && liveStatus && liveStatus !== "rejected") {
+          delete updated.registration_status;
+          entryChanged = true;
+        }
+
+        const liveRefund = resolveRefundState(row);
+        const cachedRefund = resolveRefundState(updated);
+        if (
+          (liveRefund === "refunded" && cachedRefund === "refunded") ||
+          (liveRefund === "requested" && cachedRefund === "requested")
+        ) {
+          delete updated.refund_status;
+          delete updated.refund_confirmed;
+          entryChanged = true;
+        }
+
+        if (entryChanged) {
+          changed = true;
+          if (Object.keys(updated).length === 0) {
+            delete next[key];
+          } else {
+            next[key] = updated;
+          }
+        }
+      });
+
+      if (changed) {
+        try {
+          window.localStorage.setItem(REG_OVERRIDE_STORAGE_KEY, JSON.stringify(next));
+        } catch (e) {}
+        return next;
+      }
+      return prev;
+    });
+  };
+
   const persistEventOverride = (eventId, patch) => {
     setEventOverrides((prev) => {
       const key = String(eventId);
@@ -452,131 +647,302 @@ export default function OrganizerDashboardPage() {
     });
   };
 
-  const fetchData = async () => {
-    const { data: { session } } = await supabase.auth.getSession();
+  const fetchData = async (silent = false) => {
+    if (silent && syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
 
-    if (!session?.user) {
-      router.push("/login");
-      return;
-    }
-
-    setUser(session.user);
-    setNewEmail(session.user.email || "");
-
-    const { data: userProfile } = await supabase
-      .from("profiles")
-      .select("*")
-      .eq("id", session.user.id)
-      .single();
-
-    if (userProfile?.role !== "organizer") {
-      alert("Access Denied: Only verified event organizers can access this portal.");
-      router.push("/programs");
-      return;
-    }
-
-    setProfile(userProfile);
-
-    const { data: allEventsData, error: eventsErr } = await supabase
-      .from("tourism_programs")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    if (eventsErr) {
-      console.error("Error fetching events:", eventsErr.message);
-    }
-
-    setAllEvents(allEventsData || []);
-
-    const orgId = session.user.id;
-    const orgName = (userProfile.organization || "").trim().toLowerCase();
-    const fullName = (userProfile.organizer_full_name || userProfile.full_name || "").trim().toLowerCase();
-
-    const matchedEvents = (allEventsData || []).filter((event) => {
-      const evOrgId = event.organizer_id;
-      const evOrgName = (event.organizer_name || event.organizer || "").trim().toLowerCase();
-
-      if (evOrgId && evOrgId === orgId) return true;
-      if (orgName && evOrgName.includes(orgName)) return true;
-      if (fullName && evOrgName.includes(fullName)) return true;
-      return false;
-    });
-
-    setEvents(matchedEvents);
-
-    const interestOnlyEvents = matchedEvents.filter((e) => regTypeOf(e) === "interested");
-    if (interestOnlyEvents.length > 0) {
-      const results = await Promise.all(
-        interestOnlyEvents.map(async (ev) => {
-          const { data, error } = await supabase.rpc("event_interested_list", { p_event_id: String(ev.id) });
-          if (error) console.warn("Interested list warning:", error.message);
-          return [String(ev.id), error ? null : data || []];
-        })
-      );
-      setInterestedByEvent(Object.fromEntries(results));
-    } else {
-      setInterestedByEvent({});
-    }
-
-    const { data: attendeesData } = await supabase
-      .from("event_registrations")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    const freshAttendees = attendeesData || [];
-
-    setRegOverrides((prev) => {
-      if (!prev || Object.keys(prev).length === 0) return prev;
-      let changed = false;
-      const next = { ...prev };
-      freshAttendees.forEach((row) => {
-        const key = String(row.id);
-        const cached = next[key];
-        if (!cached) return;
-        const liveStatus = norm(row.registration_status);
-        const cachedStatus = norm(cached.registration_status);
-        if (cachedStatus === "rejected" && liveStatus && liveStatus !== "rejected") {
-          delete next[key];
-          changed = true;
-        }
-      });
-      if (changed) {
-        try {
-          window.localStorage.setItem(REG_OVERRIDE_STORAGE_KEY, JSON.stringify(next));
-        } catch (e) {}
-        return next;
+      if (!session?.user) {
+        router.push("/login");
+        return;
       }
-      return prev;
-    });
 
-    setAttendees(freshAttendees);
-    setLoading(false);
+      setUser(session.user);
+
+      const { data: userProfile } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", session.user.id)
+        .single();
+
+      if (userProfile?.role !== "organizer") {
+        alert("Access Denied: Only verified event organizers can access this portal.");
+        router.push("/programs");
+        return;
+      }
+
+      setProfile(userProfile);
+
+      const { data: allEventsData, error: eventsErr } = await supabase
+        .from("tourism_programs")
+        .select("*")
+        .order("created_at", { ascending: false });
+
+      if (eventsErr) {
+        console.error("Error fetching events:", eventsErr.message);
+      }
+
+      setAllEvents(allEventsData || []);
+
+      const orgId = session.user.id;
+      const orgName = (userProfile.organization || "").trim().toLowerCase();
+      const fullName = (userProfile.organizer_full_name || userProfile.full_name || "").trim().toLowerCase();
+
+      const matchedEvents = (allEventsData || []).filter((event) => {
+        const evOrgId = event.organizer_id;
+        const evOrgName = (event.organizer_name || event.organizer || "").trim().toLowerCase();
+
+        if (evOrgId && evOrgId === orgId) return true;
+        if (orgName && evOrgName.includes(orgName)) return true;
+        if (fullName && evOrgName.includes(fullName)) return true;
+        return false;
+      });
+
+      setEvents(matchedEvents);
+
+      const interestOnlyEvents = matchedEvents.filter((e) => regTypeOf(e) === "interested");
+      if (interestOnlyEvents.length > 0) {
+        const results = await Promise.all(
+          interestOnlyEvents.map(async (ev) => {
+            const { data, error } = await supabase.rpc("event_interested_list", { p_event_id: String(ev.id) });
+            if (error) console.warn("Interested list warning:", error.message);
+            return [String(ev.id), error ? null : data || []];
+          })
+        );
+        setInterestedByEvent(Object.fromEntries(results));
+      } else {
+        setInterestedByEvent({});
+      }
+
+      const { data: attendeesData } = await supabase
+        .from("event_registrations")
+        .select("*")
+        .order("created_at", { ascending: false });
+
+      const freshAttendees = attendeesData || [];
+      reconcileRegOverrides(freshAttendees);
+      setAttendees(freshAttendees);
+    } finally {
+      syncInFlightRef.current = false;
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
     fetchData().then(() => {});
 
+    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (event === "SIGNED_OUT" || !session?.user) {
+        router.push("/login");
+        return;
+      }
+      if (session.user.email) {
+        await supabase
+          .from("profiles")
+          .update({ email: session.user.email })
+          .eq("id", session.user.id);
+      }
+    });
+
     const channel = supabase
       .channel("organizer-dashboard-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "event_registrations" }, () => fetchData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "tourism_programs" }, () => fetchData())
-      .on("postgres_changes", { event: "*", schema: "public", table: "interested_events" }, () => fetchData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "event_registrations" }, (payload) => {
+        if (payload?.eventType === "UPDATE" && payload.new?.id != null) {
+          const updatedRow = payload.new;
+          reconcileRegOverrides([updatedRow]);
+          setAttendees((prev) =>
+            prev.map((a) => (String(a.id) === String(updatedRow.id) ? { ...a, ...updatedRow } : a))
+          );
+        } else if (payload?.eventType === "DELETE" && payload.old?.id != null) {
+          const deletedId = String(payload.old.id);
+          setAttendees((prev) => prev.filter((a) => String(a.id) !== deletedId));
+        }
+        fetchData(true);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "tourism_programs" }, () => fetchData(true))
+      .on("postgres_changes", { event: "*", schema: "public", table: "interested_events" }, () => fetchData(true))
       .subscribe();
 
+    const pollInterval = setInterval(() => {
+      if (document.visibilityState === "visible") fetchData(true);
+    }, 15000);
+
     const onVisible = () => {
-      if (document.visibilityState === "visible") fetchData();
+      if (document.visibilityState === "visible") fetchData(true);
     };
+    const onFocus = () => fetchData(true);
+    const onOnline = () => fetchData(true);
     document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
 
     return () => {
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
+      authListener?.subscription?.unsubscribe();
       document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
     };
   }, [router]);
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
     router.push("/programs");
+  };
+
+  const startEditingProfile = () => {
+    setProfileForm({
+      organization: profile?.organization || "",
+      organizer_full_name: profile?.organizer_full_name || profile?.full_name || "",
+      contact_number: profile?.contact_number || "",
+      org_type: profile?.org_type || "",
+      address: profile?.address || "",
+    });
+    setValidIdFile(null);
+    setValidIdPreview("");
+    setLogoFile(null);
+    setLogoPreview("");
+    setIsEditingProfile(true);
+  };
+
+  const cancelEditingProfile = () => {
+    if (validIdPreview && validIdPreview.startsWith("blob:")) {
+      URL.revokeObjectURL(validIdPreview);
+    }
+    if (logoPreview && logoPreview.startsWith("blob:")) {
+      URL.revokeObjectURL(logoPreview);
+    }
+    setValidIdFile(null);
+    setValidIdPreview("");
+    setLogoFile(null);
+    setLogoPreview("");
+    setIsEditingProfile(false);
+  };
+
+  const handleValidIdFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      notify("Please select an image file (JPG, PNG, or WebP) for the Representative Valid ID.", "info");
+      e.target.value = "";
+      return;
+    }
+    const fileErr = validateFiles([file]);
+    if (fileErr) {
+      notify(fileErr);
+      e.target.value = "";
+      return;
+    }
+    if (validIdPreview && validIdPreview.startsWith("blob:")) {
+      URL.revokeObjectURL(validIdPreview);
+    }
+    setValidIdFile(file);
+    setValidIdPreview(URL.createObjectURL(file));
+  };
+
+  const handleLogoFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      notify("Please select an image file (JPG, PNG, or WebP) for your organization logo.", "info");
+      e.target.value = "";
+      return;
+    }
+    const fileErr = validateFiles([file]);
+    if (fileErr) {
+      notify(fileErr);
+      e.target.value = "";
+      return;
+    }
+    if (logoPreview && logoPreview.startsWith("blob:")) {
+      URL.revokeObjectURL(logoPreview);
+    }
+    setLogoFile(file);
+    setLogoPreview(URL.createObjectURL(file));
+  };
+
+  const uploadSingleProfileImage = async (file, subfolder) => {
+    try {
+      const uploaded = await uploadAttachments([file], `profiles/${user.id}/${subfolder}`);
+      if (Array.isArray(uploaded) && uploaded.length > 0) {
+        const first = uploaded[0];
+        const url = typeof first === "string" ? first : first?.url || "";
+        if (url) return url;
+      }
+    } catch (uploadErr) {
+      console.warn("Storage upload fallback to optimized data URL:", uploadErr?.message);
+    }
+    return await fileToOptimizedDataUrl(file);
+  };
+
+  const handleSaveProfileEdit = async (e) => {
+    e.preventDefault();
+    const cleanRepName = profileForm.organizer_full_name.trim();
+    if (!cleanRepName) return notify("Representative full name is required.", "info");
+
+    const cleanPhone = profileForm.contact_number.trim();
+    if (cleanPhone && !/^09\d{9}$/.test(cleanPhone)) {
+      return notify("Contact phone must be a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).");
+    }
+
+    setProfileSaving(true);
+    try {
+      let nextValidIdUrl = profile?.valid_id_url || null;
+      if (validIdFile) {
+        nextValidIdUrl = await withTimeout(
+          uploadSingleProfileImage(validIdFile, "valid-id"),
+          12000,
+          "Valid ID upload timed out. Please check your connection and try again."
+        );
+      }
+
+      let nextLogoUrl = profile?.logo_url || null;
+      if (logoFile) {
+        nextLogoUrl = await withTimeout(
+          uploadSingleProfileImage(logoFile, "logo"),
+          12000,
+          "Logo upload timed out. Please check your connection and try again."
+        );
+      }
+
+      const fullPatch = {
+        organizer_full_name: cleanRepName,
+        full_name: cleanRepName,
+        contact_number: cleanPhone || null,
+        address: profileForm.address.trim() || null,
+        valid_id_url: nextValidIdUrl,
+        logo_url: nextLogoUrl,
+      };
+
+      let { error } = await withTimeout(
+        supabase.from("profiles").update(fullPatch).eq("id", user.id),
+        15000,
+        "Saving profile timed out. Please check your connection and try again."
+      );
+
+      if (error && isMissingColumnError(error)) {
+        const { organizer_full_name, ...corePatch } = fullPatch;
+        ({ error } = await withTimeout(
+          supabase.from("profiles").update(corePatch).eq("id", user.id),
+          15000,
+          "Saving profile timed out. Please check your connection and try again."
+        ));
+      }
+
+      if (error) throw error;
+
+      setProfile((prev) => ({ ...(prev || {}), ...fullPatch }));
+      cancelEditingProfile();
+      notify("Organizer profile updated successfully.", "info");
+      fetchData(true).catch(() => {});
+    } catch (err) {
+      console.error("Error updating organizer profile:", err);
+      notify("Error updating profile: " + (err.message || "Unknown error"));
+    } finally {
+      if (isMountedRef.current) setProfileSaving(false);
+    }
   };
 
   const handleSaveEventEdit = async (e) => {
@@ -921,6 +1287,42 @@ export default function OrganizerDashboardPage() {
     }
   };
 
+  const updateRegistrationWithFallback = async (reg, candidatePayloads, localUiPatch = {}) => {
+    setBusyRegId(reg.id);
+    try {
+      let lastError = null;
+      let persistedPayload = null;
+
+      for (const payload of candidatePayloads) {
+        const { error } = await supabase
+          .from("event_registrations")
+          .update(payload)
+          .eq("id", reg.id);
+
+        if (!error) {
+          persistedPayload = payload;
+          lastError = null;
+          break;
+        }
+        lastError = error;
+        if (!isMissingColumnError(error)) throw error;
+      }
+
+      if (lastError && !persistedPayload) throw lastError;
+
+      const mergedPatch = { ...(persistedPayload || {}), ...localUiPatch };
+      persistRegOverride(reg.id, mergedPatch);
+      setAttendees((prev) => prev.map((a) => (a.id === reg.id ? { ...a, ...mergedPatch } : a)));
+      return true;
+    } catch (err) {
+      console.error("Update registration error:", err);
+      notify("Error updating registration: " + (err.message || "Unknown error"));
+      return false;
+    } finally {
+      setBusyRegId(null);
+    }
+  };
+
   const confirmRegistration = async (reg) => {
     const generatedSerial = resolveRegistrationSerial({ ...reg, registration_status: "Confirmed" });
     const ok = await askConfirm({
@@ -1008,12 +1410,24 @@ export default function OrganizerDashboardPage() {
     if (!ok) return;
 
     const nowIso = new Date().toISOString();
+    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, {
+      refundTag: "refunded",
+    });
     const fullPatch = {
       refund_status: "Refunded",
       refunded_at: nowIso,
       refund_confirmed: true,
+      rejection_reason: fallbackReason,
     };
-    const done = await updateRegistration(reg, fullPatch, null);
+    const done = await updateRegistrationWithFallback(
+      reg,
+      [
+        fullPatch,
+        { refund_status: "Refunded", rejection_reason: fallbackReason },
+        { rejection_reason: fallbackReason },
+      ],
+      fullPatch
+    );
     if (done) {
       if (refundLookupResult && String(refundLookupResult.reg?.id) === String(reg.id)) {
         setRefundLookupResult({
@@ -1022,6 +1436,7 @@ export default function OrganizerDashboardPage() {
         });
       }
       notify(`Refund confirmed for ${reg.first_name} ${reg.last_name} (${serial}). Moved to Refunded Attendees.`, "info");
+      await fetchData(true);
     }
   };
 
@@ -1034,13 +1449,35 @@ export default function OrganizerDashboardPage() {
     });
     if (!ok) return;
 
+    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, {
+      refundTag: "requested",
+      choiceTag: "refund_requested",
+    });
     const patch = {
       refund_status: "Requested",
       refunded_at: null,
       refund_confirmed: false,
+      rejection_reason: fallbackReason,
     };
-    const done = await updateRegistration(reg, patch, null);
-    if (done) notify("Refund status reverted.", "info");
+    const done = await updateRegistrationWithFallback(
+      reg,
+      [
+        {
+          ...patch,
+          tourist_refund_confirmed: false,
+          tourist_refund_confirmed_at: null,
+          reschedule_choice: "refund_requested",
+        },
+        patch,
+        { refund_status: "Requested", rejection_reason: fallbackReason },
+        { rejection_reason: fallbackReason },
+      ],
+      patch
+    );
+    if (done) {
+      notify("Refund status reverted.", "info");
+      await fetchData(true);
+    }
   };
 
   const handleRefundSerialLookup = (e) => {
@@ -1134,12 +1571,17 @@ export default function OrganizerDashboardPage() {
 
   const managedEventIds = managedEventsList.map((e) => String(e.id));
   const approvedAttendees = attendees.filter(
-    (a) => managedEventIds.includes(String(a.event_id)) && regState(a) === "confirmed" && resolveRefundState(a) !== "refunded"
+    (a) =>
+      managedEventIds.includes(String(a.event_id)) &&
+      regState(a) === "confirmed" &&
+      !isCancelledReg(a) &&
+      resolveRefundState(a) !== "refunded"
   );
   const pendingPaymentCount = attendees.filter(
     (a) =>
       managedEventIds.includes(String(a.event_id)) &&
       (regState(a) === "pending" || isResubmittedReg(a)) &&
+      !isCancelledReg(a) &&
       resolveRefundState(a) !== "refunded"
   ).length;
   const pendingAttendanceCount = approvedAttendees.filter((a) => resolveAttendanceState(a) === "marked").length;
@@ -1716,14 +2158,20 @@ export default function OrganizerDashboardPage() {
 
                           <div className="flex flex-wrap items-center gap-2">
                             {refundSt !== "refunded" ? (
-                              <button
-                                type="button"
-                                disabled={busyRegId === matchedReg.id}
-                                onClick={() => confirmRefundForAttendee(matchedReg)}
-                                className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl font-bold uppercase text-[11px] transition-all shadow-sm"
-                              >
-                                Confirm Refund Successful
-                              </button>
+                              matchedEv && !matchedEv.is_paid ? (
+                                <span className="px-3.5 py-2 rounded-xl bg-stone-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-black uppercase text-[11px]">
+                                  Free Event — No Refund Applicable
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busyRegId === matchedReg.id}
+                                  onClick={() => confirmRefundForAttendee(matchedReg)}
+                                  className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl font-bold uppercase text-[11px] transition-all shadow-sm"
+                                >
+                                  Confirm Refund Successful
+                                </button>
+                              )
                             ) : (
                               <span className="px-3.5 py-2 rounded-xl bg-emerald-100 text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-300 font-black uppercase text-[11px]">
                                 Moved to Refunded Attendees
@@ -1750,16 +2198,27 @@ export default function OrganizerDashboardPage() {
                   const interestRows = interestedByEvent[String(event.id)];
                   const isOnline = (a) => (a.payment_method || "").toLowerCase() === "online";
                   const refunded = eventRegs.filter((a) => resolveRefundState(a) === "refunded");
+                  const requestedRefunds = eventRegs.filter((a) => resolveRefundState(a) === "requested");
+                  const cancelledRegs = eventRegs.filter(
+                    (a) => isCancelledReg(a) && resolveRefundState(a) !== "refunded"
+                  );
                   const official = eventRegs.filter(
-                    (a) => regState(a) === "confirmed" && resolveRefundState(a) !== "refunded"
+                    (a) =>
+                      regState(a) === "confirmed" &&
+                      !isCancelledReg(a) &&
+                      resolveRefundState(a) !== "refunded"
                   );
                   const resubmittedRegs = eventRegs.filter(
-                    (a) => isResubmittedReg(a) && resolveRefundState(a) !== "refunded"
+                    (a) =>
+                      isResubmittedReg(a) &&
+                      !isCancelledReg(a) &&
+                      resolveRefundState(a) !== "refunded"
                   );
                   const pendingCash = eventRegs.filter(
                     (a) =>
                       regState(a) === "pending" &&
                       !isResubmittedReg(a) &&
+                      !isCancelledReg(a) &&
                       !isOnline(a) &&
                       resolveRefundState(a) !== "refunded"
                   );
@@ -1767,6 +2226,7 @@ export default function OrganizerDashboardPage() {
                     (a) =>
                       regState(a) === "pending" &&
                       !isResubmittedReg(a) &&
+                      !isCancelledReg(a) &&
                       isOnline(a) &&
                       resolveRefundState(a) !== "refunded"
                   );
@@ -1774,10 +2234,11 @@ export default function OrganizerDashboardPage() {
                     (a) =>
                       regState(a) === "rejected" &&
                       !isResubmittedReg(a) &&
+                      !isCancelledReg(a) &&
                       resolveRefundState(a) !== "refunded"
                   );
                   const pendingTotal = pendingCash.length + pendingOnline.length + resubmittedRegs.length;
-                  const refundReqCount = official.filter((a) => resolveRefundState(a) === "requested").length;
+                  const refundReqCount = requestedRefunds.length;
                   const presentCount = official.filter((a) => resolveAttendanceState(a) === "confirmed").length;
                   const checkedInAwaitingCount = official.filter((a) => resolveAttendanceState(a) === "marked").length;
                   const showPaymentTabs = !!event.is_paid || pendingTotal + rejected.length > 0;
@@ -1800,6 +2261,8 @@ export default function OrganizerDashboardPage() {
                     "pending-online": pendingOnline,
                     resubmitted: resubmittedRegs,
                     rejected,
+                    cancelled: cancelledRegs,
+                    "requested-refunds": requestedRefunds,
                     refunded,
                   };
                   const tabs = [
@@ -1813,7 +2276,11 @@ export default function OrganizerDashboardPage() {
                           ["rejected", "Rejected", rejected.length],
                         ]
                       : []),
-                    ...(event.is_paid || refunded.length > 0 || refundReqCount > 0 || isCancelledOrRescheduled
+                    ["cancelled", "Cancelled", cancelledRegs.length],
+                    ...(Boolean(event.is_paid) || requestedRefunds.length > 0
+                      ? [["requested-refunds", "Requested Refunds", requestedRefunds.length]]
+                      : []),
+                    ...(Boolean(event.is_paid) || refunded.length > 0
                       ? [["refunded", "Refunded Attendees", refunded.length]]
                       : []),
                   ];
@@ -1849,10 +2316,14 @@ export default function OrganizerDashboardPage() {
                     "pending-online": "No participants are waiting for an online payment check.",
                     resubmitted: "No resubmitted registrations are waiting for review.",
                     rejected: "No rejected registrations.",
+                    cancelled: "No tourists have cancelled their registration for this event.",
+                    "requested-refunds": "No tourists have requested a refund for this event yet.",
                     refunded: "No attendees have been marked as refunded for this event yet.",
                   }[tab];
 
                   const isOfficialOrAttendanceTab = tab === "official" || tab === "attendance" || tab === "refunded";
+                  const hasSerialColumn =
+                    isOfficialOrAttendanceTab || tab === "requested-refunds" || tab === "cancelled";
 
                   return (
                     <div key={event.id} className="bg-white dark:bg-slate-900 rounded-2xl border border-stone-200/90 dark:border-slate-800 p-5 sm:p-6 shadow-sm space-y-4">
@@ -1881,6 +2352,11 @@ export default function OrganizerDashboardPage() {
                             {refundReqCount > 0 && (
                               <span className="px-2.5 py-0.5 text-[10px] font-black rounded-full uppercase bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800">
                                 {refundReqCount} refund requested
+                              </span>
+                            )}
+                            {cancelledRegs.length > 0 && (
+                              <span className="px-2.5 py-0.5 text-[10px] font-black rounded-full uppercase bg-stone-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                {cancelledRegs.length} cancelled
                               </span>
                             )}
                             {refunded.length > 0 && (
@@ -1969,9 +2445,9 @@ export default function OrganizerDashboardPage() {
                           ) : (
                             <>
                               <p className="text-xs font-black uppercase text-slate-700 dark:text-slate-200">Total interested: {interestRows.length}</p>
-                              <div className="border border-stone-200 dark:border-slate-700 rounded-xl overflow-x-auto">
+                              <div className="border border-stone-200 dark:border-slate-700 rounded-xl overflow-x-auto max-h-[460px] overflow-y-auto">
                                 <table className="w-full text-left text-xs">
-                                  <thead className="bg-stone-50 dark:bg-slate-800 font-bold uppercase text-[11px] text-slate-500 dark:text-slate-300 border-b border-stone-200 dark:border-slate-700">
+                                  <thead className="sticky top-0 z-10 bg-stone-50 dark:bg-slate-800 font-bold uppercase text-[11px] text-slate-500 dark:text-slate-300 border-b border-stone-200 dark:border-slate-700">
                                     <tr>
                                       <th className="p-3.5">Tourist</th>
                                       <th className="p-3.5">Email</th>
@@ -2014,7 +2490,7 @@ export default function OrganizerDashboardPage() {
                                   className={`ml-1 ${
                                     key === "resubmitted" && Number(count) > 0
                                       ? "text-violet-700 dark:text-violet-400 font-black"
-                                      : (key.startsWith("pending") && Number(count) > 0) ||
+                                      : ((key.startsWith("pending") || key === "requested-refunds") && Number(count) > 0) ||
                                         (key === "attendance" && checkedInAwaitingCount > 0)
                                       ? "text-amber-600 dark:text-amber-400 font-black"
                                       : "text-slate-400 dark:text-slate-500 font-semibold"
@@ -2075,6 +2551,26 @@ export default function OrganizerDashboardPage() {
                               </p>
                               <p className="text-[11px] text-violet-900/90 dark:text-violet-200/90">
                                 These participants updated their registration and payment details after a previous rejection. Review their updated payment method, reference number, or receipt before approving or rejecting.
+                              </p>
+                            </div>
+                          )}
+                          {tab === "requested-refunds" && (
+                            <div className="text-xs text-amber-950 dark:text-amber-200 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 rounded-xl p-3.5 font-medium space-y-1">
+                              <p className="font-black uppercase text-[10px] tracking-wider text-amber-800 dark:text-amber-300">
+                                Requested Refunds
+                              </p>
+                              <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                                Tourists who requested a refund after this event was rescheduled or cancelled. Verify their Serial ID and payment proof, complete the refund, and click Confirm Refund so they can confirm receipt on their dashboard.
+                              </p>
+                            </div>
+                          )}
+                          {tab === "cancelled" && (
+                            <div className="text-xs text-slate-700 dark:text-slate-200 bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 rounded-xl p-3.5 font-medium space-y-1">
+                              <p className="font-black uppercase text-[10px] tracking-wider text-slate-800 dark:text-slate-200">
+                                Cancelled Registrations
+                              </p>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                                Participants who cancelled their registration for this event.
                               </p>
                             </div>
                           )}
@@ -2147,21 +2643,22 @@ export default function OrganizerDashboardPage() {
                               {emptyText}
                             </div>
                           ) : (
-                            <div className="border border-stone-200 dark:border-slate-700 rounded-xl overflow-x-auto">
+                            <div className="border border-stone-200 dark:border-slate-700 rounded-xl overflow-x-auto max-h-[460px] overflow-y-auto">
                               <table className="w-full text-left text-xs">
-                                <thead className="bg-stone-50 dark:bg-slate-800 font-bold uppercase text-[11px] text-slate-500 dark:text-slate-300 border-b border-stone-200 dark:border-slate-700">
+                                <thead className="sticky top-0 z-10 bg-stone-50 dark:bg-slate-800 font-bold uppercase text-[11px] text-slate-500 dark:text-slate-300 border-b border-stone-200 dark:border-slate-700">
                                   <tr>
-                                    {isOfficialOrAttendanceTab && <th className="p-3.5">Serial ID</th>}
+                                    {hasSerialColumn && <th className="p-3.5">Serial ID</th>}
                                     <th className="p-3.5">Participant Name</th>
                                     <th className="p-3.5">Contact Info</th>
                                     <th className="p-3.5">Gender</th>
                                     <th className="p-3.5">Age</th>
                                     <th className="p-3.5">Home Address</th>
                                     <th className="p-3.5">Registered Date</th>
-                                    {(showPaymentTabs || tab === "refunded") && <th className="p-3.5">Payment</th>}
+                                    {(showPaymentTabs || tab === "refunded" || tab === "requested-refunds") && <th className="p-3.5">Payment</th>}
                                     {isOfficialOrAttendanceTab && <th className="p-3.5">Attendance</th>}
                                     {tab === "rejected" && <th className="p-3.5">Reason</th>}
-                                    {tab !== "rejected" && <th className="p-3.5 text-right">Actions</th>}
+                                    {tab === "cancelled" && <th className="p-3.5">Status</th>}
+                                    {tab !== "rejected" && tab !== "cancelled" && <th className="p-3.5 text-right">Actions</th>}
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-stone-100 dark:divide-slate-800 text-slate-700 dark:text-slate-200 font-medium [&>tr:hover]:!bg-stone-100/70 dark:[&>tr:hover]:!bg-slate-800">
@@ -2170,6 +2667,7 @@ export default function OrganizerDashboardPage() {
                                     const attendance = resolveAttendanceState(a);
                                     const attMeta = attendanceBadgeMeta(attendance);
                                     const refundState = resolveRefundState(a);
+                                    const touristConfirmedRefund = isTouristRefundConfirmed(a);
                                     const isResubmitted = isResubmittedReg(a);
 
                                     return (
@@ -2183,7 +2681,7 @@ export default function OrganizerDashboardPage() {
                                             : ""
                                         }`}
                                       >
-                                        {isOfficialOrAttendanceTab && (
+                                        {hasSerialColumn && (
                                           <td className="p-3.5 font-mono text-[11px] font-black text-slate-900 dark:text-slate-100 whitespace-nowrap">
                                             {serialId || "—"}
                                           </td>
@@ -2217,7 +2715,7 @@ export default function OrganizerDashboardPage() {
                                         <td className="p-3.5 font-bold">{a.age} yrs</td>
                                         <td className="p-3.5 max-w-[200px] truncate" title={a.home_address}>{a.home_address}</td>
                                         <td className="p-3.5">{new Date(a.created_at).toLocaleDateString()}</td>
-                                        {(showPaymentTabs || tab === "refunded") && (
+                                        {(showPaymentTabs || tab === "refunded" || tab === "requested-refunds") && (
                                           <td className="p-3.5">
                                             <span className="font-bold text-slate-800 dark:text-slate-100">{a.payment_method || "N/A"}</span>
                                             {a.amount_due ? <span className="text-slate-500 dark:text-slate-400"> {peso(a.amount_due)}</span> : null}
@@ -2238,6 +2736,11 @@ export default function OrganizerDashboardPage() {
                                                 Refunded {a.refunded_at ? `• ${new Date(a.refunded_at).toLocaleDateString()}` : ""}
                                               </span>
                                             )}
+                                            {refundState === "refunded" && touristConfirmedRefund && (
+                                              <span className="block w-fit mt-1 px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300 text-[9px] font-black uppercase">
+                                                Confirmed by Tourist ✓
+                                              </span>
+                                            )}
                                           </td>
                                         )}
                                         {isOfficialOrAttendanceTab && (
@@ -2247,8 +2750,15 @@ export default function OrganizerDashboardPage() {
                                             </span>
                                           </td>
                                         )}
-                                        {tab === "rejected" && <td className="p-3.5 text-rose-700 dark:text-rose-300">{a.rejection_reason || "-"}</td>}
-                                        {tab !== "rejected" && (
+                                        {tab === "rejected" && <td className="p-3.5 text-rose-700 dark:text-rose-300">{cleanRegRejectionReason(a.rejection_reason) || "-"}</td>}
+                                        {tab === "cancelled" && (
+                                          <td className="p-3.5">
+                                            <span className="px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-stone-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                              {cleanRegRejectionReason(a.rejection_reason) || "Cancelled by Tourist"}
+                                            </span>
+                                          </td>
+                                        )}
+                                        {tab !== "rejected" && tab !== "cancelled" && (
                                           <td className="p-3.5 text-right whitespace-nowrap">
                                             <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
                                               {tab === "refunded" ? (
@@ -2260,6 +2770,17 @@ export default function OrganizerDashboardPage() {
                                                 >
                                                   Revert Refund
                                                 </button>
+                                              ) : tab === "requested-refunds" ? (
+                                                (Boolean(event.is_paid) || refundState === "requested") && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => confirmRefundForAttendee(a)}
+                                                    disabled={busyRegId === a.id}
+                                                    className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-60 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all"
+                                                  >
+                                                    Confirm Refund
+                                                  </button>
+                                                )
                                               ) : regState(a) === "pending" || isResubmitted ? (
                                                 <>
                                                   <button
@@ -2282,7 +2803,7 @@ export default function OrganizerDashboardPage() {
                                                 </>
                                               ) : (
                                                 <>
-                                                  {(event.is_paid || refundState === "requested" || isCancelledOrRescheduled) && (
+                                                  {Boolean(event.is_paid) && (
                                                     <button
                                                       type="button"
                                                       onClick={() => confirmRefundForAttendee(a)}
@@ -2432,158 +2953,428 @@ export default function OrganizerDashboardPage() {
                 <h1 className="text-xl font-black text-slate-900 dark:text-slate-100 uppercase tracking-tight">Organizer Verification Profile</h1>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-semibold mt-0.5">Your official registered entity information.</p>
               </div>
-              <button
-                onClick={() => setActiveTab("overview")}
-                className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 text-slate-700 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 rounded-xl font-bold text-xs transition-all whitespace-nowrap self-start md:self-auto"
-              >
-                ← Overview
-              </button>
+              <div className="flex items-center gap-2 self-start md:self-auto">
+                {!isEditingProfile && (
+                  <button
+                    type="button"
+                    onClick={startEditingProfile}
+                    className="px-4 py-2 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-xl font-bold text-xs transition-all whitespace-nowrap shadow-sm"
+                  >
+                    Edit Profile
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    if (isEditingProfile) cancelEditingProfile();
+                    setActiveTab("overview");
+                  }}
+                  className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 text-slate-700 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 rounded-xl font-bold text-xs transition-all whitespace-nowrap"
+                >
+                  ← Overview
+                </button>
+              </div>
             </div>
 
             <div className="max-w-2xl mx-auto py-2">
-              <div className="bg-white dark:bg-slate-900 rounded-3xl border border-stone-200/90 dark:border-slate-800 shadow-sm p-8 text-center space-y-6">
-                <div className="flex flex-col items-center space-y-3">
-                  {profile?.logo_url ? (
-                    <img
-                      src={profile.logo_url}
-                      alt="Organization Logo"
-                      className="w-24 h-24 object-cover rounded-2xl shadow-md border border-stone-200 dark:border-slate-700"
-                    />
-                  ) : (
-                    <div className="w-24 h-24 rounded-2xl bg-stone-800 text-stone-50 dark:bg-slate-700 dark:text-slate-100 font-black text-3xl flex items-center justify-center shadow-md uppercase">
-                      {profile?.organization?.[0] || profile?.full_name?.[0] || "O"}
+              {!isEditingProfile ? (
+                <div className="bg-white dark:bg-slate-900 rounded-3xl border border-stone-200/90 dark:border-slate-800 shadow-sm p-8 text-center space-y-6">
+                  <div className="flex flex-col items-center space-y-3">
+                    {profile?.logo_url ? (
+                      <img
+                        src={profile.logo_url}
+                        alt="Organization Logo"
+                        className="w-24 h-24 object-cover rounded-2xl shadow-md border border-stone-200 dark:border-slate-700"
+                      />
+                    ) : (
+                      <div className="w-24 h-24 rounded-2xl bg-stone-800 text-stone-50 dark:bg-slate-700 dark:text-slate-100 font-black text-3xl flex items-center justify-center shadow-md uppercase">
+                        {profile?.organization?.[0] || profile?.full_name?.[0] || "O"}
+                      </div>
+                    )}
+                    <div>
+                      <h2 className="text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
+                        {profile?.organization || profile?.full_name || "Organizer Profile"}
+                      </h2>
+                      <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">{user?.email || profile?.email}</p>
                     </div>
-                  )}
-                  <div>
-                    <h2 className="text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
-                      {profile?.organization || profile?.full_name || "Organizer Profile"}
-                    </h2>
-                    <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">{profile?.email}</p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-left border-t border-stone-100 dark:border-slate-800 pt-6">
+                    <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
+                      <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Representative Full Name</p>
+                      <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.organizer_full_name || profile?.full_name || "Not provided"}</p>
+                    </div>
+                    <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
+                      <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Contact Phone</p>
+                      <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.contact_number || "Not provided"}</p>
+                    </div>
+                    <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
+                      <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Organization Type</p>
+                      <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.org_type || "Not provided"}</p>
+                    </div>
+                    <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
+                      <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Office / Home Address</p>
+                      <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.address || "Not provided"}</p>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-stone-100 dark:border-slate-800 pt-6 text-left">
+                    <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider mb-3.5">Verification Documents</p>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+                      {profile?.business_permit_no ? (
+                        <div className="space-y-1.5">
+                          <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Business Permit</p>
+                          {profile.business_permit_no.startsWith("data:image") || profile.business_permit_no.startsWith("http") ? (
+                            <button type="button" onClick={() => setViewerSrc(profile.business_permit_no)} className="w-full group">
+                              <img
+                                src={profile.business_permit_no}
+                                alt="Business Permit"
+                                className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
+                              />
+                            </button>
+                          ) : (
+                            <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl flex items-center justify-center p-2 text-center text-xs font-bold text-slate-700 dark:text-slate-200 overflow-hidden break-all">
+                              {profile.business_permit_no}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 opacity-55">
+                          <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">Business Permit</p>
+                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
+                            N/A
+                          </div>
+                        </div>
+                      )}
+
+                      {profile?.bir_tin ? (
+                        <div className="space-y-1.5">
+                          <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">BIR TIN</p>
+                          {profile.bir_tin.startsWith("data:image") || profile.bir_tin.startsWith("http") ? (
+                            <button type="button" onClick={() => setViewerSrc(profile.bir_tin)} className="w-full group">
+                              <img
+                                src={profile.bir_tin}
+                                alt="BIR TIN"
+                                className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
+                              />
+                            </button>
+                          ) : (
+                            <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl flex items-center justify-center p-2 text-center text-xs font-bold text-slate-700 dark:text-slate-200 overflow-hidden break-all">
+                              {profile.bir_tin}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 opacity-55">
+                          <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">BIR TIN</p>
+                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
+                            N/A
+                          </div>
+                        </div>
+                      )}
+
+                      {profile?.dti_sec_reg ? (
+                        <div className="space-y-1.5">
+                          <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">DTI / SEC</p>
+                          {profile.dti_sec_reg.startsWith("data:image") || profile.dti_sec_reg.startsWith("http") ? (
+                            <button type="button" onClick={() => setViewerSrc(profile.dti_sec_reg)} className="w-full group">
+                              <img
+                                src={profile.dti_sec_reg}
+                                alt="DTI SEC Reg"
+                                className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
+                              />
+                            </button>
+                          ) : (
+                            <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl flex items-center justify-center p-2 text-center text-xs font-bold text-slate-700 dark:text-slate-200 overflow-hidden break-all">
+                              {profile.dti_sec_reg}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 opacity-55">
+                          <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">DTI / SEC</p>
+                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
+                            N/A
+                          </div>
+                        </div>
+                      )}
+
+                      {profile?.valid_id_url ? (
+                        <div className="space-y-1.5">
+                          <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Valid ID</p>
+                          <button type="button" onClick={() => setViewerSrc(profile.valid_id_url)} className="w-full group">
+                            <img
+                              src={profile.valid_id_url}
+                              alt="Valid ID"
+                              className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
+                            />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 opacity-55">
+                          <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">Valid ID</p>
+                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
+                            N/A
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
+              ) : (
+                <form
+                  onSubmit={handleSaveProfileEdit}
+                  className="bg-white dark:bg-slate-900 rounded-3xl border border-stone-200/90 dark:border-slate-800 shadow-sm p-8 space-y-6 text-xs font-semibold"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-100 dark:border-slate-800 pb-4">
+                    <div>
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-200 bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 px-2.5 py-1 rounded-full">
+                        Inline Profile Editor
+                      </span>
+                      <h2 className="text-lg font-black text-slate-900 dark:text-slate-100 mt-1.5">
+                        Update Organizer & Representative Details
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={cancelEditingProfile}
+                      disabled={profileSaving}
+                      className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 rounded-xl font-bold text-xs transition-all self-start sm:self-auto"
+                    >
+                      Cancel
+                    </button>
+                  </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-left border-t border-stone-100 dark:border-slate-800 pt-6">
-                  <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-                    <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Representative Full Name</p>
-                    <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.organizer_full_name || profile?.full_name || "Not provided"}</p>
-                  </div>
-                  <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-                    <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Contact Phone</p>
-                    <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.contact_number || "Not provided"}</p>
-                  </div>
-                  <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-                    <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Organization Type</p>
-                    <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.org_type || "Not provided"}</p>
-                  </div>
-                  <div className="p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-                    <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Office / Home Address</p>
-                    <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1">{profile?.address || "Not provided"}</p>
-                  </div>
-                </div>
-
-                <div className="border-t border-stone-100 dark:border-slate-800 pt-6 text-left">
-                  <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider mb-3.5">Verification Documents</p>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-                    {profile?.business_permit_no ? (
-                      <div className="space-y-1.5">
-                        <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Business Permit</p>
-                        {profile.business_permit_no.startsWith("data:image") || profile.business_permit_no.startsWith("http") ? (
-                          <button type="button" onClick={() => setViewerSrc(profile.business_permit_no)} className="w-full group">
-                            <img
-                              src={profile.business_permit_no}
-                              alt="Business Permit"
-                              className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
-                            />
-                          </button>
-                        ) : (
-                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl flex items-center justify-center p-2 text-center text-xs font-bold text-slate-700 dark:text-slate-200 overflow-hidden break-all">
-                            {profile.business_permit_no}
-                          </div>
-                        )}
-                      </div>
+                  <div className="flex flex-col sm:flex-row items-center gap-4 p-4 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700">
+                    {logoPreview || profile?.logo_url ? (
+                      <img
+                        src={logoPreview || profile.logo_url}
+                        alt="Organization Logo Preview"
+                        className="w-20 h-20 object-cover rounded-2xl shadow-sm border border-stone-200 dark:border-slate-700 flex-shrink-0"
+                      />
                     ) : (
-                      <div className="space-y-1.5 opacity-55">
-                        <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">Business Permit</p>
-                        <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
-                          N/A
-                        </div>
+                      <div className="w-20 h-20 rounded-2xl bg-stone-800 text-stone-50 dark:bg-slate-700 dark:text-slate-100 font-black text-2xl flex items-center justify-center shadow-sm uppercase flex-shrink-0">
+                        {profileForm.organization?.[0] || profileForm.organizer_full_name?.[0] || "O"}
                       </div>
                     )}
-
-                    {profile?.bir_tin ? (
-                      <div className="space-y-1.5">
-                        <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">BIR TIN</p>
-                        {profile.bir_tin.startsWith("data:image") || profile.bir_tin.startsWith("http") ? (
-                          <button type="button" onClick={() => setViewerSrc(profile.bir_tin)} className="w-full group">
-                            <img
-                              src={profile.bir_tin}
-                              alt="BIR TIN"
-                              className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
-                            />
-                          </button>
-                        ) : (
-                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl flex items-center justify-center p-2 text-center text-xs font-bold text-slate-700 dark:text-slate-200 overflow-hidden break-all">
-                            {profile.bir_tin}
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5 opacity-55">
-                        <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">BIR TIN</p>
-                        <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
-                          N/A
-                        </div>
-                      </div>
-                    )}
-
-                    {profile?.dti_sec_reg ? (
-                      <div className="space-y-1.5">
-                        <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">DTI / SEC</p>
-                        {profile.dti_sec_reg.startsWith("data:image") || profile.dti_sec_reg.startsWith("http") ? (
-                          <button type="button" onClick={() => setViewerSrc(profile.dti_sec_reg)} className="w-full group">
-                            <img
-                              src={profile.dti_sec_reg}
-                              alt="DTI SEC Reg"
-                              className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
-                            />
-                          </button>
-                        ) : (
-                          <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl flex items-center justify-center p-2 text-center text-xs font-bold text-slate-700 dark:text-slate-200 overflow-hidden break-all">
-                            {profile.dti_sec_reg}
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5 opacity-55">
-                        <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">DTI / SEC</p>
-                        <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
-                          N/A
-                        </div>
-                      </div>
-                    )}
-
-                    {profile?.valid_id_url ? (
-                      <div className="space-y-1.5">
-                        <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Valid ID</p>
-                        <button type="button" onClick={() => setViewerSrc(profile.valid_id_url)} className="w-full group">
-                          <img
-                            src={profile.valid_id_url}
-                            alt="Valid ID"
-                            className="w-full h-24 object-cover rounded-xl border border-stone-200 dark:border-slate-700 shadow-xs group-hover:opacity-90 transition-opacity"
+                    <div className="space-y-1.5 text-center sm:text-left flex-1">
+                      <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Organization Logo</p>
+                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                        <label className="px-3.5 py-2 bg-white hover:bg-stone-100 dark:bg-slate-900 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-stone-200 dark:border-slate-600 rounded-xl font-bold text-[11px] cursor-pointer transition-colors">
+                          {logoFile ? "Change Selected Logo" : "Update Logo"}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={handleLogoFileChange}
+                            className="hidden"
                           />
+                        </label>
+                        {logoFile && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (logoPreview && logoPreview.startsWith("blob:")) URL.revokeObjectURL(logoPreview);
+                              setLogoFile(null);
+                              setLogoPreview("");
+                            }}
+                            className="px-3 py-2 text-[11px] font-bold text-rose-700 dark:text-rose-300 hover:underline"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {logoFile ? logoFile.name : "JPG, PNG, or WebP up to 10MB"}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Organization / Entity Name
+                      </label>
+                      <input
+                        type="text"
+                        disabled
+                        value={profile?.organization || profileForm.organization || ""}
+                        className="w-full p-3.5 bg-stone-100 dark:bg-slate-800/80 border border-stone-200/70 dark:border-slate-700 rounded-xl font-bold text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Representative Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={profileForm.organizer_full_name}
+                        onChange={(e) => setProfileForm({ ...profileForm, organizer_full_name: e.target.value })}
+                        placeholder="e.g. Juan Dela Cruz"
+                        className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Contact Phone
+                      </label>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={11}
+                        value={profileForm.contact_number}
+                        onChange={(e) => setProfileForm({ ...profileForm, contact_number: e.target.value.replace(/\D/g, "").slice(0, 11) })}
+                        placeholder="e.g. 0917 123 4567"
+                        className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Organization Type
+                      </label>
+                      <input
+                        type="text"
+                        disabled
+                        value={profile?.org_type || profileForm.org_type || "Not provided"}
+                        className="w-full p-3.5 bg-stone-100 dark:bg-slate-800/80 border border-stone-200/70 dark:border-slate-700 rounded-xl font-bold text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Office / Home Address
+                      </label>
+                      <input
+                        type="text"
+                        value={profileForm.address}
+                        onChange={(e) => setProfileForm({ ...profileForm, address: e.target.value })}
+                        placeholder="e.g. Brgy. V, Daet, Camarines Norte"
+                        className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Registered Email
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelEditingProfile();
+                            setActiveTab("settings");
+                          }}
+                          className="text-[11px] font-bold text-slate-700 dark:text-slate-300 underline hover:opacity-80"
+                        >
+                          Change email in Account settings →
                         </button>
                       </div>
-                    ) : (
-                      <div className="space-y-1.5 opacity-55">
-                        <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">Valid ID</p>
-                        <div className="w-full h-24 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 border-dashed rounded-xl flex items-center justify-center text-[10px] font-bold text-slate-400 uppercase">
-                          N/A
+                      <input
+                        type="email"
+                        disabled
+                        value={user?.email || profile?.email || ""}
+                        className="w-full p-3.5 bg-stone-100 dark:bg-slate-800/80 border border-stone-200/70 dark:border-slate-700 rounded-xl font-bold text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="border-t border-stone-100 dark:border-slate-800 pt-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[10px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">
+                          Representative Valid ID
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Upload a clear photo of the authorized representative's government-issued Valid ID.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label className="px-3.5 py-2 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-xl font-bold text-[11px] cursor-pointer transition-all shadow-2xs">
+                          {validIdFile ? "Choose Different ID" : profile?.valid_id_url ? "Replace Valid ID" : "Upload Valid ID"}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={handleValidIdFileChange}
+                            className="hidden"
+                          />
+                        </label>
+                        {validIdFile && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (validIdPreview && validIdPreview.startsWith("blob:")) {
+                                URL.revokeObjectURL(validIdPreview);
+                              }
+                              setValidIdFile(null);
+                              setValidIdPreview("");
+                            }}
+                            className="px-3 py-2 bg-stone-100 hover:bg-stone-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-rose-700 dark:text-rose-300 rounded-xl font-bold text-[11px] transition-colors"
+                          >
+                            Undo
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {validIdPreview || profile?.valid_id_url ? (
+                      <div className="p-3.5 bg-stone-50/80 dark:bg-slate-800 rounded-2xl border border-stone-200/70 dark:border-slate-700 flex flex-col sm:flex-row items-center gap-4">
+                        <button
+                          type="button"
+                          onClick={() => setViewerSrc(validIdPreview || profile.valid_id_url)}
+                          className="w-full sm:w-44 h-28 rounded-xl overflow-hidden border border-stone-200 dark:border-slate-700 shadow-xs group flex-shrink-0"
+                        >
+                          <img
+                            src={validIdPreview || profile.valid_id_url}
+                            alt="Representative Valid ID"
+                            className="w-full h-full object-cover group-hover:opacity-90 transition-opacity"
+                          />
+                        </button>
+                        <div className="space-y-1 text-center sm:text-left">
+                          <span
+                            className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                              validIdFile
+                                ? "bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300"
+                                : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300"
+                            }`}
+                          >
+                            {validIdFile ? "New ID Selected (Unsaved)" : "Current Valid ID on File"}
+                          </span>
+                          <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                            {validIdFile ? validIdFile.name : "Representative Government ID"}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Click the image to inspect full size before saving.
+                          </p>
                         </div>
+                      </div>
+                    ) : (
+                      <div className="p-6 bg-stone-50/60 dark:bg-slate-800/60 border border-dashed border-stone-200 dark:border-slate-700 rounded-2xl text-center text-[11px] font-bold text-slate-400 uppercase">
+                        No Representative Valid ID uploaded yet
                       </div>
                     )}
                   </div>
-                </div>
-              </div>
+
+                  <div className="flex flex-col sm:flex-row gap-3 pt-2 border-t border-stone-100 dark:border-slate-800">
+                    <button
+                      type="submit"
+                      disabled={profileSaving}
+                      className="w-full py-3.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 rounded-xl font-bold uppercase tracking-wider shadow-sm transition-all"
+                    >
+                      {profileSaving ? "Saving Profile..." : "Save Profile Changes"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelEditingProfile}
+                      disabled={profileSaving}
+                      className="px-6 py-3.5 bg-stone-100 hover:bg-stone-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 rounded-xl font-bold transition-all whitespace-nowrap"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         )}
@@ -2602,42 +3393,13 @@ export default function OrganizerDashboardPage() {
                 ← Overview
               </button>
             </div>
-            <div className="bg-white dark:bg-slate-900 p-8 rounded-3xl border border-stone-200/90 dark:border-slate-800 max-w-md space-y-5 text-xs font-semibold shadow-sm">
-              <div>
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">Registered Email</label>
-                <input
-                  type="email"
-                  disabled
-                  value={newEmail}
-                  className="w-full p-3.5 bg-stone-100 dark:bg-slate-800/80 border border-stone-200/70 dark:border-slate-700 rounded-xl font-bold text-slate-600 dark:text-slate-400 cursor-not-allowed"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">New Password</label>
-                <input
-                  type="password"
-                  placeholder="••••••••"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
-                />
-              </div>
-              <button
-                onClick={async () => {
-                  if (!newPassword) return notify("Please enter a new password first.", "info");
-                  const { error } = await supabase.auth.updateUser({ password: newPassword });
-                  if (error) {
-                    notify("Error updating password: " + error.message);
-                  } else {
-                    setNewPassword("");
-                    setPwSaved(true);
-                    setTimeout(() => setPwSaved(false), 2000);
-                  }
-                }}
-                className="w-full py-3.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-xl font-bold uppercase tracking-wider shadow-sm transition-all"
-              >
-                {pwSaved ? "Saved ✓" : "Save Account Settings"}
-              </button>
+            <div className="max-w-xl mx-auto py-2">
+              <AccountSecurityCard
+                user={user}
+                profile={profile}
+                onUpdated={() => fetchData(true)}
+                onEmailUpdated={() => fetchData(true)}
+              />
             </div>
           </div>
         )}
