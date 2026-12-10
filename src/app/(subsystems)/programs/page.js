@@ -1065,39 +1065,8 @@ export default function ProgramsPage() {
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-3">
-            {user ? (
-              <>
-                {!isRoleReady ? (
-                  <span className="px-4 py-2 bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-xl text-xs font-bold animate-pulse">
-                    Loading portal...
-                  </span>
-                ) : isAdmin ? (
-                  <Link href="/admin">
-                    <button className="px-4 py-2 bg-blue-900 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-sm">
-                      ← Back to Admin Control Center
-                    </button>
-                  </Link>
-                ) : isOrganizer ? (
-                  <Link href="/organizer/dashboard">
-                    <button className="px-4 py-2 bg-blue-900 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-sm">
-                      ← Back to Organizer Dashboard
-                    </button>
-                  </Link>
-                ) : (
-                  <Link href="/tourist/dashboard">
-                    <button className="px-4 py-2 bg-blue-900 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-all shadow-sm">
-                      Open Tourist Portal →
-                    </button>
-                  </Link>
-                )}
-                <button
-                  onClick={handleLogout}
-                  className="px-4 py-2 bg-white hover:bg-rose-50 text-slate-700 hover:text-rose-600 border border-slate-200 hover:border-rose-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:hover:text-rose-300 dark:border-slate-700 rounded-xl text-xs font-bold transition-all shadow-sm"
-                >
-                  Log Out
-                </button>
-              </>
-            ) : (
+            {/* Signed in: My Dashboard and Sign out are in the site header. */}
+            {!user && (
               <div className="flex items-center gap-2">
                 <Link href="/login">
                   <Button variant="secondary" className="text-xs py-2 px-5 bg-white hover:bg-slate-100 text-blue-900 border border-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700">
