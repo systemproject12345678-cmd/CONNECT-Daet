@@ -131,6 +131,8 @@ export default function SubmitProposalPage() {
   const [sessionUser, setSessionUser] = useState(null);
   const [orgProfile, setOrgProfile] = useState(null);
   const [existingEvents, setExistingEvents] = useState([]);
+  // "checking" until we know who is signed in; then "ok" or the reason the form is not available.
+  const [access, setAccess] = useState("checking");
 
   useEffect(() => {
     const loadInitialData = async () => {
@@ -144,7 +146,10 @@ export default function SubmitProposalPage() {
 
       setExistingEvents(programsData || []);
 
-      if (!session?.user) return;
+      if (!session?.user) {
+        setAccess("signed-out");
+        return;
+      }
       setSessionUser(session.user);
 
       const { data: profile } = await supabase
@@ -154,6 +159,8 @@ export default function SubmitProposalPage() {
         .single();
 
       setOrgProfile(profile);
+      const role = String(profile?.role || "").toLowerCase();
+      setAccess(role !== "organizer" ? "not-organizer" : profile?.status !== "Approved" ? "not-approved" : "ok");
       if (profile?.role === "organizer") {
         setOrganizerName((prev) => prev || profile.organization || profile.organizer_full_name || profile.full_name || "");
       }
@@ -402,6 +409,48 @@ export default function SubmitProposalPage() {
       setSubmitting(false);
     }
   };
+
+  // Only approved organizers can submit proposals (the database enforces the same rule).
+  if (access !== "ok") {
+    const blocked = {
+      checking: { title: "Loading...", text: "", link: null },
+      "signed-out": {
+        title: "Sign in to submit a proposal",
+        text: "Event proposals are submitted by registered event organizers. Please sign in with your organizer account, or create one.",
+        link: { href: "/login", label: "Sign in" },
+        link2: { href: "/register?role=organizer", label: "Register as an organizer" },
+      },
+      "not-organizer": {
+        title: "Organizer accounts only",
+        text: "Only event organizers can submit event proposals. You can browse and join events from the public schedule.",
+        link: { href: "/programs", label: "Browse events" },
+      },
+      "not-approved": {
+        title: "Your organizer account is not approved yet",
+        text: "The Municipal Tourism Office is still reviewing your organizer account. You can submit proposals once it is approved.",
+        link: { href: "/pending-approval", label: "View account status" },
+      },
+    }[access];
+    return (
+      <div className="daet-ui max-w-xl mx-auto py-16 px-4 text-center space-y-4">
+        <h1 className="text-xl font-black text-slate-900 dark:text-slate-100">{blocked.title}</h1>
+        {blocked.text && <p className="text-sm text-slate-600 dark:text-slate-300">{blocked.text}</p>}
+        <div className="flex flex-wrap justify-center gap-3">
+          {blocked.link && (
+            <Link href={blocked.link.href} className="px-4 py-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white text-xs font-bold uppercase">
+              {blocked.link.label}
+            </Link>
+          )}
+          {blocked.link2 && (
+            <Link href={blocked.link2.href} className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-slate-800 text-xs font-bold uppercase">
+              {blocked.link2.label}
+            </Link>
+          )}
+        </div>
+        {feedbackUI}
+      </div>
+    );
+  }
 
   return (
     <div className="daet-ui max-w-3xl mx-auto py-10 px-4 space-y-6">
@@ -698,7 +747,7 @@ export default function SubmitProposalPage() {
               {registrationType === "interested" && (
                 <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-100 rounded-xl p-3 font-medium">
                   Once the Tourism Office approves this event, tourists will only see an <strong>Interested</strong> button on it
-                  (no "Join this event"). You will be able to see how many tourists are interested from your Organizer Dashboard, so you know how many people to expect.
+                  (no &ldquo;Join this event&rdquo;). You will be able to see how many tourists are interested from your Organizer Dashboard, so you know how many people to expect.
                 </p>
               )}
 

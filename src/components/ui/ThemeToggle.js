@@ -1,22 +1,39 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+
+const THEME_KEY = "connect_daet_theme";
+const THEME_EVENT = "connect-daet-theme";
+
+// The saved theme lives in localStorage; every toggle on the page follows it.
+const subscribe = (onChange) => {
+  window.addEventListener(THEME_EVENT, onChange);
+  window.addEventListener("storage", onChange);
+  return () => {
+    window.removeEventListener(THEME_EVENT, onChange);
+    window.removeEventListener("storage", onChange);
+  };
+};
+const readDarkMode = () => {
+  try {
+    return window.localStorage.getItem(THEME_KEY) === "dark";
+  } catch (e) {
+    return false;
+  }
+};
 
 export default function ThemeToggle({ className = "" }) {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useSyncExternalStore(subscribe, readDarkMode, () => false);
 
   useEffect(() => {
-    const savedTheme = localStorage.getItem("connect_daet_theme");
-    const isDark = savedTheme === "dark";
-    setDarkMode(isDark);
-    document.documentElement.classList.toggle("dark", isDark);
-  }, []);
+    document.documentElement.classList.toggle("dark", darkMode);
+  }, [darkMode]);
 
   const handleToggle = () => {
-    const nextMode = !darkMode;
-    setDarkMode(nextMode);
-    document.documentElement.classList.toggle("dark", nextMode);
-    localStorage.setItem("connect_daet_theme", nextMode ? "dark" : "light");
+    try {
+      window.localStorage.setItem(THEME_KEY, darkMode ? "light" : "dark");
+    } catch (e) {}
+    window.dispatchEvent(new Event(THEME_EVENT));
   };
 
   return (

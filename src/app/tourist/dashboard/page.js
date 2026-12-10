@@ -350,22 +350,17 @@ export default function TouristDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [rawRegistrations, setRegistrations] = useState([]);
   const [regOverrides, setRegOverrides] = useState(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = window.localStorage.getItem(TOURIST_REG_OVERRIDE_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch (e) {
-      return {};
+    // The database now stores every field, so old browser copies are discarded: they could hide
+    // later changes (for example an approved reschedule still showing as "Reschedule Requested").
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(TOURIST_REG_OVERRIDE_KEY);
+      } catch (e) {}
     }
+    return {};
   });
-  const registrations = useMemo(
-    () =>
-      rawRegistrations.map((r) => {
-        const ov = regOverrides[String(r.id)];
-        return ov ? { ...r, ...stripServerOnly(ov) } : r;
-      }),
-    [rawRegistrations, regOverrides]
-  );
+  // Bookings are shown exactly as the database has them.
+  const registrations = rawRegistrations;
   const [rawEventsMap, setEventsMap] = useState({});
   const [rawAllEvents, setRawAllEvents] = useState([]);
   const [interestedRaw, setInterestedRaw] = useState([]);
@@ -1275,7 +1270,7 @@ export default function TouristDashboardPage() {
 
             {visibleRegistrations.length === 0 ? (
               <div className="bg-white dark:bg-slate-900 p-12 rounded-2xl border border-dashed border-stone-200 dark:border-slate-800 text-center space-y-3 shadow-sm">
-                <p className="text-slate-400 dark:text-slate-500 text-xs font-bold uppercase">You haven't registered for any active events yet.</p>
+                <p className="text-slate-400 dark:text-slate-500 text-xs font-bold uppercase">You haven&apos;t registered for any active events yet.</p>
                 <Link href="/programs">
                   <button className="px-4 py-2.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-xl font-bold text-xs transition-all shadow-sm">
                     Find an event to join
@@ -1835,7 +1830,7 @@ export default function TouristDashboardPage() {
 
             {upcomingInterested.length === 0 ? (
               <div className="bg-white dark:bg-slate-900 p-12 rounded-2xl border border-dashed border-stone-200 dark:border-slate-800 text-center space-y-3 shadow-sm">
-                <p className="text-slate-400 dark:text-slate-500 text-xs font-bold uppercase">You haven't marked any upcoming events as interested.</p>
+                <p className="text-slate-400 dark:text-slate-500 text-xs font-bold uppercase">You haven&apos;t marked any upcoming events as interested.</p>
                 <Link href="/programs">
                   <button className="px-4 py-2.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 rounded-xl font-bold text-xs transition-all shadow-sm">
                     Browse events

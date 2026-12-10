@@ -305,7 +305,7 @@ export default function EventCalendar({
     });
   }, [eventsByDate, selectedYear, focusedMonth]);
 
-  const selectedDayEvents = eventsByDate[selectedDate] || [];
+  const selectedDayEvents = useMemo(() => eventsByDate[selectedDate] || [], [eventsByDate, selectedDate]);
 
   const selectedDayConflicts = useMemo(() => {
     if (selectedDayEvents.length < 2) return [];

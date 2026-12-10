@@ -679,29 +679,9 @@ export default function UnifiedAdminDashboard() {
       const recipientIds = [...userIdSet];
       if (recipientIds.length === 0) return 0;
 
-      const nowIso = new Date().toISOString();
-      const rows = recipientIds.map((uid) => ({
-        user_id: uid,
-        event_id: event.id,
-        type,
-        title,
-        message,
-        reason: reason || null,
-        organizer_contact_info: contactInfo || null,
-        is_read: false,
-        created_at: nowIso,
-      }));
-
-      await supabase.from("notifications").insert(rows);
-
-      await supabase
-        .from("event_registrations")
-        .update({
-          event_notice_status: type,
-          event_notice_at: nowIso,
-        })
-        .eq("event_id", event.id);
-
+      // Tourists see the change on their dashboard straight from the event itself (status, new
+      // schedule and reason), so there is nothing else to store here. (The old code wrote to a
+      // "notifications" table and two booking columns that do not exist, and always failed silently.)
       return recipientIds.length;
     } catch (e) {
       return 0;

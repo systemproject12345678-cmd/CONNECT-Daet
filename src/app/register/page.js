@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useRef, useMemo } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useState, useRef, useMemo } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import Button from "@/components/ui/Button";
@@ -53,13 +53,15 @@ function PasswordEyeIcon({ open }) {
   );
 }
 
-export default function RegisterPage() {
+function RegisterPageForm() {
   const router = useRouter();
   const noticeRef = useRef(null);
   // Blocks a second submit while the first one is still running (double clicks, Enter spam).
   const submitLockRef = useRef(false);
 
-  const [roleTab, setRoleTab] = useState("tourist");
+  // "/register?role=organizer" (from the "Submit an event proposal" links) opens the organizer form.
+  const searchParams = useSearchParams();
+  const [roleTab, setRoleTab] = useState(() => (searchParams.get("role") === "organizer" ? "organizer" : "tourist"));
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState(null);
 
@@ -655,7 +657,7 @@ export default function RegisterPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-gray-600 mb-1">ORGANIZER'S FULL NAME *</label>
+                  <label className="block text-gray-600 mb-1">ORGANIZER&apos;S FULL NAME *</label>
                   <input
                     type="text"
                     required
@@ -969,5 +971,13 @@ export default function RegisterPage() {
         </p>
       </div>
     </div>
+  );
+}
+// useSearchParams needs a Suspense boundary on pages that are pre-rendered.
+export default function RegisterPage() {
+  return (
+    <Suspense fallback={null}>
+      <RegisterPageForm />
+    </Suspense>
   );
 }

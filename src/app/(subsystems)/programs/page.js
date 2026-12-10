@@ -464,7 +464,10 @@ export default function ProgramsPage() {
       try {
         const [evRes, regRes, countRes] = await Promise.all([
           supabase.from("tourism_programs").select("*").order("created_at", { ascending: false }),
-          supabase.from("event_registrations").select("*"),
+          // Only the visitor's own bookings (slot totals come from event_slot_counts). Signed-out visitors have none.
+          user?.id
+            ? supabase.from("event_registrations").select("*").eq("user_id", user.id)
+            : Promise.resolve({ data: [], error: null }),
           supabase.rpc("event_slot_counts"),
         ]);
 
@@ -2016,7 +2019,7 @@ export default function ProgramsPage() {
                       <li><strong>Forfeiture of Fees:</strong> Cancelling your registration will remove you from the official attendee and participant lists. However, cancellation does not entitle you to a refund of any registration fees or payments previously made. All payments are permanently forfeited upon cancellation.</li>
                     </ul>
                     <p className="font-bold text-slate-800 dark:text-slate-100 pt-1">5. Event Modifications & Force Majeure</p>
-                    <p>The Municipal Tourism Office of Daet and event organizers reserve the right to modify, postpone, or cancel events due to unforeseen circumstances, safety concerns, or force majeure events (such as severe weather, natural disasters, or public emergencies). In the event of a postponement or cancellation initiated by the organizer, alternative accommodations or rescheduling options may be provided at the organizer's discretion, but cash refunds remain strictly excluded.</p>
+                    <p>The Municipal Tourism Office of Daet and event organizers reserve the right to modify, postpone, or cancel events due to unforeseen circumstances, safety concerns, or force majeure events (such as severe weather, natural disasters, or public emergencies). In the event of a postponement or cancellation initiated by the organizer, alternative accommodations or rescheduling options may be provided at the organizer&apos;s discretion, but cash refunds remain strictly excluded.</p>
                   </div>
                   <label className="flex items-start gap-2 mt-2 cursor-pointer group">
                     <input type="checkbox" required checked={acceptedTC} onChange={(e) => setAcceptedTC(e.target.checked)} className="mt-0.5 accent-blue-900 dark:accent-blue-500 w-4 h-4" />
@@ -2274,7 +2277,7 @@ export default function ProgramsPage() {
                 <span className="text-[10px] font-black text-blue-900 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70 border border-blue-200/70 dark:border-blue-800/50 px-3 py-1 rounded-full uppercase">
                   Account Required
                 </span>
-                <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Join "{authRequiredEvent.event_name}"</h3>
+                <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Join &ldquo;{authRequiredEvent.event_name}&rdquo;</h3>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   To participate in this event, please log in or create a tourist account. Verified accounts can complete event registration forms.
                 </p>

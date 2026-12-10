@@ -476,13 +476,14 @@ export default function OrganizerDashboardPage() {
   const [rawEvents, setEvents] = useState([]);
   const [rawAllEvents, setAllEvents] = useState([]);
   const [eventOverrides, setEventOverrides] = useState(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = window.localStorage.getItem(EVENT_OVERRIDE_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch (e) {
-      return {};
+    // The database now stores every field, so old browser copies are discarded: they could hide
+    // later changes (for example an approved reschedule still showing as "Reschedule Requested").
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(EVENT_OVERRIDE_STORAGE_KEY);
+      } catch (e) {}
     }
+    return {};
   });
   const now = useNow(30000);
   const syncInFlightRef = useRef(false);
@@ -496,42 +497,28 @@ export default function OrganizerDashboardPage() {
   }, []);
   const events = useMemo(
     () =>
-      rawEvents.map((e) => {
-        const ov = eventOverrides[String(e.id)];
-        return withLiveStatus(ov ? { ...e, ...ov } : e, now);
-      }),
-    [rawEvents, eventOverrides, now]
+      rawEvents.map((e) => withLiveStatus(e, now)),
+    [rawEvents, now]
   );
   const allEvents = useMemo(
     () =>
-      rawAllEvents.map((e) => {
-        const ov = eventOverrides[String(e.id)];
-        return withLiveStatus(ov ? { ...e, ...ov } : e, now);
-      }),
-    [rawAllEvents, eventOverrides, now]
+      rawAllEvents.map((e) => withLiveStatus(e, now)),
+    [rawAllEvents, now]
   );
 
   const [rawAttendees, setAttendees] = useState([]);
   const [regOverrides, setRegOverrides] = useState(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = window.localStorage.getItem(REG_OVERRIDE_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch (e) {
-      return {};
+    // The database now stores every field, so old browser copies are discarded: they could hide
+    // later changes (for example an approved reschedule still showing as "Reschedule Requested").
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(REG_OVERRIDE_STORAGE_KEY);
+      } catch (e) {}
     }
+    return {};
   });
-  const attendees = useMemo(
-    () =>
-      rawAttendees.map((a) => {
-        const ov = regOverrides[String(a.id)];
-        if (!ov) return a;
-        // Attendance and the tourist's schedule decision always come from the database, never a browser cache.
-        const { attendance_status, attendance_confirmed_at, checked_in_at, reschedule_choice, reschedule_responded_at, ...rest } = ov;
-        return { ...a, ...rest };
-      }),
-    [rawAttendees, regOverrides]
-  );
+  // Bookings are shown exactly as the database has them.
+  const attendees = rawAttendees;
   const [interestedByEvent, setInterestedByEvent] = useState({});
   const [viewingTeam, setViewingTeam] = useState(null);
   const [calendarSelectedEvent, setCalendarSelectedEvent] = useState(null);
@@ -1435,7 +1422,6 @@ export default function OrganizerDashboardPage() {
     const fullPatch = {
       refund_status: "Refunded",
       refunded_at: nowIso,
-      refund_confirmed: true,
       rejection_reason: fallbackReason,
     };
     const done = await updateRegistrationWithFallback(
@@ -1475,7 +1461,6 @@ export default function OrganizerDashboardPage() {
     const patch = {
       refund_status: "Requested",
       refunded_at: null,
-      refund_confirmed: false,
       rejection_reason: fallbackReason,
     };
     const done = await updateRegistrationWithFallback(
@@ -2109,7 +2094,7 @@ export default function OrganizerDashboardPage() {
                   Verify Tourist Serial ID & Confirm Refund
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                  Search a tourist's Serial ID from your conversation outside the system to verify their registration and confirm their refund.
+                  Search a tourist&apos;s Serial ID from your conversation outside the system to verify their registration and confirm their refund.
                 </p>
               </div>
 
@@ -3294,7 +3279,7 @@ export default function OrganizerDashboardPage() {
                           Representative Valid ID
                         </p>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Upload a clear photo of the authorized representative's government-issued Valid ID.
+                          Upload a clear photo of the authorized representative&apos;s government-issued Valid ID.
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
@@ -3495,7 +3480,7 @@ export default function OrganizerDashboardPage() {
               <span className="text-[10px] font-black text-teal-800 dark:text-teal-300 bg-teal-100 dark:bg-teal-950/70 px-3 py-1 rounded-full uppercase tracking-wider">
                 Requirements
               </span>
-              <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">Send documents for "{requirementsEvent.event_name}"</h2>
+              <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">Send documents for &quot;{requirementsEvent.event_name}&quot;</h2>
               {requirementsEvent.approval_instructions && (
                 <p className="text-xs text-teal-900 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-100 dark:border-teal-900/60 rounded-xl p-3.5 mt-3 font-medium whitespace-pre-line">
                   <strong>Tourism Office instructions:</strong> {requirementsEvent.approval_instructions}
@@ -3715,7 +3700,7 @@ export default function OrganizerDashboardPage() {
                 Event Cancellation
               </span>
               <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">
-                Request Cancellation for "{cancelingEvent.event_name}"
+                Request Cancellation for &quot;{cancelingEvent.event_name}&quot;
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Provide your reason and contact information so registered tourists can reach out to you for refunds or inquiries. This request awaits admin approval.
@@ -3786,7 +3771,7 @@ export default function OrganizerDashboardPage() {
                 Event Rescheduling
               </span>
               <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">
-                Request Rescheduling for "{reschedulingEvent.event_name}"
+                Request Rescheduling for &quot;{reschedulingEvent.event_name}&quot;
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Submit your proposed new schedule, reason, and contact details for admin approval. Once approved, joined tourists will be notified and can choose to continue or request a refund.
