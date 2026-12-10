@@ -47,18 +47,59 @@ export function isScheduleInPast(dateStr, timeStr, now = new Date()) {
 export const PAST_SCHEDULE_MESSAGE =
   "The event date and time have already passed. Please choose a future date and start time.";
 
-// True once the event is less than 48 hours away (or has started). Unknown dates are not locked.
+// Organizers can ask for a new schedule only until 3 days (72 hours) before the event.
+export const RESCHEDULE_DEADLINE_MS = 3 * DAY_MS;
+
+// Refunds: true once the event is less than 48 hours away (or has started). Unknown dates are not locked.
 export function isWithinChangeDeadline(event, now = new Date()) {
   const win = getEventWindow(event);
   if (!win) return false;
   return win.start.getTime() - now.getTime() < CHANGE_DEADLINE_MS;
 }
 
+// Rescheduling: true once the event is less than 3 days away (or has started).
+export function isWithinRescheduleDeadline(event, now = new Date()) {
+  const win = getEventWindow(event);
+  if (!win) return false;
+  return win.start.getTime() - now.getTime() < RESCHEDULE_DEADLINE_MS;
+}
+
 export const RESCHEDULE_CLOSED_MESSAGE =
-  "Rescheduling is no longer available. Schedule changes must be requested at least 48 hours (2 days) before the event starts.";
+  "Rescheduling is no longer available. Schedule changes can only be requested until 3 days before the event starts.";
 
 export const REFUND_CLOSED_MESSAGE =
-  "Refund requests are no longer available. Refunds must be requested at least 48 hours (2 days) before the event starts.";
+  "Refund requests are no longer available. Refunds must be requested at least 2 days (48 hours) before the event starts.";
+
+// ---- Duplicate events ----
+// Same rule as the database: an event blocks a new one with the same name while it is active
+// (not rejected, cancelled or completed, and not yet ended) and it belongs to the same organizer,
+// or it is on the same date and start time.
+const normName = (s) => String(s ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+const INACTIVE_EVENT_STATUSES = ["rejected", "cancelled", "canceled", "completed"];
+
+export function findActiveDuplicateEvent(events, candidate, now = new Date()) {
+  const name = normName(candidate?.event_name);
+  if (!name) return null;
+  const sameTime = (a, b) => String(a || "").slice(0, 5) === String(b || "").slice(0, 5);
+  return (
+    (events || []).find((ev) => {
+      if (!ev || (candidate.id != null && String(ev.id) === String(candidate.id))) return false;
+      if (normName(ev.event_name) !== name) return false;
+      if (INACTIVE_EVENT_STATUSES.includes(String(ev.status || "").trim().toLowerCase())) return false;
+      const win = getEventWindow({ ...ev, event_date: ev.end_date || ev.event_date });
+      if (win && win.end.getTime() <= now.getTime()) return false;
+      const sameOrganizer = String(ev.organizer_id ?? "") === String(candidate.organizer_id ?? "");
+      const sameSchedule =
+        String(ev.event_date || "") === String(candidate.event_date || "") && sameTime(ev.event_time, candidate.event_time);
+      return sameOrganizer || sameSchedule;
+    }) || null
+  );
+}
+
+export function duplicateEventMessage(ev) {
+  const when = [ev?.event_date, ev?.event_time ? String(ev.event_time).slice(0, 5) : ""].filter(Boolean).join(" ");
+  return `The event "${ev?.event_name}"${when ? ` (${when})` : ""} already exists and is not completed yet. You can create this event again once it is completed.`;
+}
 
 // True while the event's own date and time say it is happening (works for Rescheduled events too).
 export function isEventHappeningNow(event, now = new Date()) {

@@ -40,6 +40,36 @@ const BOOKABLE_STATUSES = ["approved", "upcoming", "ongoing", "cancellation requ
 const PH_MOBILE_REGEX = /^09\d{9}$/;
 // Accepts 09XXXXXXXXX and +63 / 63 forms (also pasted with spaces or dashes) and stores 09XXXXXXXXX.
 const sanitizePhoneInput = (value) => normalizePhMobile(value) || cleanPhoneTyping(value);
+
+// Pre-fills the Event Participation Form from the signed-in tourist's account details.
+// Only fields the profile actually has are returned, so nothing the tourist typed is blanked out.
+const GENDER_OPTIONS = ["Male", "Female", "Other"];
+const CIVIL_STATUS_OPTIONS = ["Single", "Married", "Widowed", "Separated"];
+const matchOption = (value, options) =>
+  options.find((o) => o.toLowerCase() === String(value ?? "").trim().toLowerCase()) || null;
+
+function profileToRegForm(profile, email) {
+  const patch = {};
+  const fullName = String(profile?.full_name ?? "").trim().replace(/\s+/g, " ");
+  if (fullName) {
+    const parts = fullName.split(" ");
+    patch.firstName = parts[0];
+    patch.lastName = parts.slice(1).join(" ");
+  }
+  const gender = matchOption(profile?.sex, GENDER_OPTIONS);
+  if (gender) patch.gender = gender;
+  const age = parseInt(profile?.age, 10);
+  if (age >= 1 && age <= 120) patch.age = String(age);
+  const civil = matchOption(profile?.civil_status, CIVIL_STATUS_OPTIONS);
+  if (civil) patch.civilStatus = civil;
+  const address = String(profile?.address ?? "").trim();
+  if (address) patch.homeAddress = address;
+  const phone = normalizePhMobile(profile?.contact_number);
+  if (phone) patch.phoneNumber = phone;
+  const mail = String(email || profile?.email || "").trim();
+  if (mail) patch.email = mail;
+  return patch;
+}
 const PHONE_FORMAT_HINT = `Enter a valid PH mobile number (${PHONE_HINT})`;
 const norm = (s) => (typeof s === "string" || typeof s === "number" ? String(s).trim().toLowerCase() : "");
 
@@ -322,12 +352,7 @@ export default function ProgramsPage() {
           writeCachedRole(sessionUser.id, profile.role);
           setCachedRoleState({ userId: sessionUser.id, role: norm(profile.role) });
         }
-        setRegForm((prev) => ({
-          ...prev,
-          email: sessionUser.email || "",
-          firstName: profile?.full_name ? profile.full_name.split(" ")[0] : "",
-          lastName: profile?.full_name ? profile.full_name.split(" ").slice(1).join(" ") : "",
-        }));
+        setRegForm((prev) => ({ ...prev, ...profileToRegForm(profile, sessionUser.email) }));
       }
       setLoadingProfile(false);
     };
@@ -721,6 +746,8 @@ export default function ProgramsPage() {
   };
 
   const openRegistration = (event) => {
+    // Always start from the tourist's saved account details.
+    if (userProfile) setRegForm((prev) => ({ ...prev, ...profileToRegForm(userProfile, user?.email) }));
     setPayForm({ method: "cash", reference: "" });
     setProofFile([]);
     setAcceptedTC(false);

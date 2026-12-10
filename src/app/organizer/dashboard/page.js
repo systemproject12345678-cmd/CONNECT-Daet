@@ -14,7 +14,9 @@ import { withLiveStatus, useNow, formatTimeRange, regTypeOf, REG_TYPE_LABEL, tea
 import TimePicker from "@/components/ui/TimePicker";
 import {
   isScheduleInPast,
-  isWithinChangeDeadline,
+  isWithinRescheduleDeadline,
+  findActiveDuplicateEvent,
+  duplicateEventMessage,
   todayKey,
   PAST_SCHEDULE_MESSAGE,
   RESCHEDULE_CLOSED_MESSAGE,
@@ -251,7 +253,7 @@ const resolveRegistrationSerial = (r) => {
   return "";
 };
 
-// Attendance is recorded only by the tourist (Mark as Present on their dashboard). Organizers see it read-only.
+// Attendance is recorded only by the tourist (Mark Your Attendance on their dashboard). Organizers see it read-only.
 // Older rows may carry "Marked" / "Confirmed" from the previous two-step flow; both count as present.
 const resolveAttendanceState = (r) => {
   if (!r) return "unmarked";
@@ -903,6 +905,12 @@ export default function OrganizerDashboardPage() {
     if (cleanPhone && !/^09\d{9}$/.test(cleanPhone)) {
       return notify("Contact phone must be a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).");
     }
+    if (cleanPhone && cleanPhone !== (profile?.contact_number || "").trim()) {
+      const { data: phoneTaken } = await supabase.rpc("daet_phone_registered", { p_phone: cleanPhone, p_exclude: user.id });
+      if (phoneTaken === true) {
+        return notify(`The contact number ${cleanPhone} is already used by another account. Please use a different number.`);
+      }
+    }
 
     setProfileSaving(true);
     try {
@@ -971,6 +979,9 @@ export default function OrganizerDashboardPage() {
     if (editingEvent.event_end_date && editingEvent.event_end_date < editingEvent.event_date) {
       return notify("The end date cannot be earlier than the proposed date.", "info");
     }
+    // The same event cannot exist twice until the first one is completed (also enforced by the database).
+    const blockingDuplicate = findActiveDuplicateEvent(allEvents, { ...editingEvent, organizer_id: user?.id ?? editingEvent.organizer_id });
+    if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate), "info");
     const editMatches = findDuplicateEvents(editingEvent, allEvents);
     if (editMatches.length > 0) {
       const sample = editMatches[0];
@@ -1093,7 +1104,7 @@ export default function OrganizerDashboardPage() {
   };
 
   const openRescheduleModal = (event) => {
-    if (isWithinChangeDeadline(event)) {
+    if (isWithinRescheduleDeadline(event)) {
       notify(RESCHEDULE_CLOSED_MESSAGE, "info");
       return;
     }
@@ -1109,7 +1120,7 @@ export default function OrganizerDashboardPage() {
 
   const handleRequestReschedule = async (e) => {
     e.preventDefault();
-    if (isWithinChangeDeadline(reschedulingEvent)) return notify(RESCHEDULE_CLOSED_MESSAGE, "info");
+    if (isWithinRescheduleDeadline(reschedulingEvent)) return notify(RESCHEDULE_CLOSED_MESSAGE, "info");
     if (!rescheduleDate) return notify("Please select the proposed new start date.", "info");
     if (rescheduleEndDate && rescheduleEndDate < rescheduleDate) {
       return notify("The proposed end date cannot be earlier than the start date.", "info");
@@ -1379,27 +1390,11 @@ export default function OrganizerDashboardPage() {
     if (done) notify(`Payment confirmed. Serial ID ${generatedSerial} issued.`, "info");
   };
 
-  const moveToPending = async (reg) => {
-    const ok = await askConfirm({
-      title: "Move back to pending?",
-      message: `${reg.first_name} ${reg.last_name} will leave the official attendee list until you confirm their payment again.`,
-      confirmLabel: "Move to pending",
-      tone: "danger",
-    });
-    if (!ok) return;
-    const corePatch = { registration_status: "Pending", confirmed_at: null };
-    const done = await updateRegistration(
-      reg,
-      {
-        ...corePatch,
-        serial_id: null,
-      },
-      corePatch
-    );
-    if (done) notify("Registration moved back to pending.", "info");
-  };
-
   const confirmRefundForAttendee = async (reg) => {
+    // Refunds are only confirmed for tourists who asked for one (Requested Refunds tab).
+    if (resolveRefundState(reg) !== "requested") {
+      return notify("This tourist has not requested a refund, so there is nothing to confirm.", "info");
+    }
     const serial = resolveRegistrationSerial(reg);
     const ok = await askConfirm({
       title: "Confirm refund successful?",
@@ -1509,6 +1504,9 @@ export default function OrganizerDashboardPage() {
       event: matchedEvent,
     });
     setExpandedEventId(matched.event_id);
+    if (resolveRefundState(matched) === "requested") {
+      setAttendeeTabs((prev) => ({ ...prev, [matched.event_id]: "requested-refunds" }));
+    }
   };
 
   const handleRejectRegistration = async (e) => {
@@ -1976,7 +1974,7 @@ export default function OrganizerDashboardPage() {
 
                         {isApproved && (
                           <>
-                            {isWithinChangeDeadline(event, now) ? (
+                            {isWithinRescheduleDeadline(event, now) ? (
                               <div className="w-full space-y-1">
                                 <button
                                   type="button"
@@ -2010,6 +2008,8 @@ export default function OrganizerDashboardPage() {
                           <button
                             type="button"
                             onClick={() => {
+                              // Paid events open straight on Requested Refunds, where refunds are confirmed.
+                              if (event.is_paid) setAttendeeTabs((prev) => ({ ...prev, [event.id]: "requested-refunds" }));
                               setExpandedEventId(event.id);
                               setActiveTab("attendees");
                             }}
@@ -2174,7 +2174,11 @@ export default function OrganizerDashboardPage() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
-                            {refundSt !== "refunded" ? (
+                            {refundSt === "none" ? (
+                              <span className="px-3.5 py-2 rounded-xl bg-stone-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-black uppercase text-[11px]">
+                                {matchedEv && !matchedEv.is_paid ? "Free Event — No Refund Applicable" : "No Refund Requested"}
+                              </span>
+                            ) : refundSt !== "refunded" ? (
                               matchedEv && !matchedEv.is_paid ? (
                                 <span className="px-3.5 py-2 rounded-xl bg-stone-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-black uppercase text-[11px]">
                                   Free Event — No Refund Applicable
@@ -2524,7 +2528,7 @@ export default function OrganizerDashboardPage() {
                                   Official Event Attendance Monitor
                                 </p>
                                 <p className="text-emerald-900 dark:text-emerald-300 font-medium">
-                                  Attendance is recorded by tourists themselves using Mark as Present on their dashboard. This list is read-only for organizers.
+                                  Attendance is recorded by tourists themselves using Mark Your Attendance on their dashboard. This list is read-only for organizers.
                                 </p>
                               </div>
                               <div className="flex flex-wrap gap-2 text-[11px] font-black">
@@ -2782,7 +2786,7 @@ export default function OrganizerDashboardPage() {
                                                   Revert Refund
                                                 </button>
                                               ) : tab === "requested-refunds" ? (
-                                                (Boolean(event.is_paid) || refundState === "requested") && (
+                                                refundState === "requested" && (
                                                   <button
                                                     type="button"
                                                     onClick={() => confirmRefundForAttendee(a)}
@@ -2813,27 +2817,20 @@ export default function OrganizerDashboardPage() {
                                                   </button>
                                                 </>
                                               ) : (
-                                                <>
-                                                  {Boolean(event.is_paid) && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => confirmRefundForAttendee(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all"
-                                                    >
-                                                      Confirm Refund
-                                                    </button>
-                                                  )}
-                                                  {showPaymentTabs && (
-                                                    <button
-                                                      onClick={() => moveToPending(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className="px-2.5 py-1.5 bg-amber-50/90 hover:bg-amber-100 border border-amber-200/80 text-amber-800 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 dark:border-amber-800/60 dark:text-amber-300 rounded-lg font-bold text-[10px] uppercase transition-all"
-                                                    >
-                                                      Move to pending
-                                                    </button>
-                                                  )}
-                                                </>
+                                                refundState === "requested" ? (
+                                                // Refunds are handled only in the Requested Refunds tab.
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setAttendeeTabs({ ...attendeeTabs, [event.id]: "requested-refunds" })}
+                                                  className="px-3 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all"
+                                                >
+                                                  View Refund Request
+                                                </button>
+                                              ) : (
+                                                <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">
+                                                  {event.is_paid ? "Payment confirmed" : "Registered"}
+                                                </span>
+                                              )
                                               )}
                                             </div>
                                           </td>

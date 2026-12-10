@@ -222,6 +222,21 @@ export default function RegisterPage() {
       const { data: emailTaken, error: existingErr } = await supabase.rpc("daet_email_registered", {
         p_email: cleanEmail,
       });
+      // Organizers: one account per contact number. Checked before the login is created.
+      if (roleTab === "organizer" && cleanPhone) {
+        const { data: phoneTaken, error: phoneErr } = await supabase.rpc("daet_phone_registered", {
+          p_phone: cleanPhone,
+        });
+        if (!phoneErr && phoneTaken === true) {
+          showNotice(
+            "error",
+            `The contact number ${cleanPhone} is already used by another account. Please use a different number or sign in to your existing account.`,
+            true
+          );
+          return;
+        }
+      }
+
       if (!existingErr && emailTaken === true) {
         showNotice(
           "error",

@@ -1292,7 +1292,7 @@ export default function TouristDashboardPage() {
                   const isCancelled = evStatusNorm === "cancelled";
                   const isRescheduled = evStatusNorm === "rescheduled";
                   // A rescheduled event keeps the "Rescheduled" status, so follow its new date and time here
-                  // to know when it is happening (for Mark as Present) or finished.
+                  // to know when it is happening (for Mark Your Attendance) or finished.
                   const rescheduledClock = isRescheduled ? getLiveStatus({ ...event, status: "Approved" }, now) : null;
                   const phase =
                     rescheduledClock === "Ongoing" || rescheduledClock === "Completed" ? rescheduledClock : getPhase(event.status);
@@ -1519,15 +1519,9 @@ export default function TouristDashboardPage() {
                             {/* The decision buttons live only in the action column, so they never appear twice. */}
                             {awaitingDecision && (
                               <p className="font-semibold leading-relaxed">
-                                Please choose one option on the right: <strong>Continue with the Event</strong>
-                                {isPaidConfirmed ? (
-                                  canRequestRefundNow ? (
-                                    <> or <strong>Request Refund</strong></>
-                                  ) : null
-                                ) : (
-                                  <> or <strong>Cancel Registration</strong></>
-                                )}
-                                . Your choice is final and cannot be changed afterwards.
+                                Please choose one option on the right: <strong>Continue Schedule</strong>
+                                {canRequestRefundNow ? <>, <strong>Request Refund</strong>,</> : null} or{" "}
+                                <strong>Cancel Registration</strong>. Your choice is final and the other options disappear once you choose.
                               </p>
                             )}
                             {awaitingDecision && isPaidConfirmed && refundWindowClosed && (
@@ -1537,7 +1531,7 @@ export default function TouristDashboardPage() {
                               <p className="font-semibold leading-relaxed">
                                 You chose to continue with the new schedule.
                                 {attendanceEligible && !isOngoing && phase !== "Completed"
-                                  ? " A Mark as Present button will appear here while the event is happening."
+                                  ? " A Mark Your Attendance button will appear here while the event is happening."
                                   : ""}
                               </p>
                             )}
@@ -1606,7 +1600,7 @@ export default function TouristDashboardPage() {
                             <p className="font-medium">
                               {attendance === "confirmed"
                                 ? "Your attendance has been recorded. Show your Serial ID at the venue if asked."
-                                : "Tap \"Mark as Present\" on the right once you are at the venue. Only you can record your attendance."}
+                                : "Tap \"Mark Your Attendance\" on the right once you are at the venue. Only you can record your attendance."}
                             </p>
                           </div>
                         )}
@@ -1749,16 +1743,18 @@ export default function TouristDashboardPage() {
                             )}
                             {awaitingDecision && (
                               <>
+                                {/* One choice only: Continue Schedule, Request Refund or Cancel Registration.
+                                    After any of them, awaitingDecision is false and all three disappear. */}
                                 <button
                                   type="button"
                                   onClick={() => handleContinueRescheduledEvent(reg)}
                                   disabled={isChoiceBusy}
                                   className="w-full py-2.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
                                 >
-                                  {isChoiceBusy ? "Saving..." : "Continue with the Event"}
+                                  {isChoiceBusy ? "Saving..." : "Continue Schedule"}
                                 </button>
-                                {isPaidConfirmed ? (
-                                  canRequestRefundNow ? (
+                                {isPaidConfirmed &&
+                                  (canRequestRefundNow ? (
                                     <button
                                       type="button"
                                       onClick={() => handleRequestRefund(reg)}
@@ -1769,19 +1765,17 @@ export default function TouristDashboardPage() {
                                     </button>
                                   ) : (
                                     <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 leading-snug text-center">
-                                      Refund requests closed 48 hours before the event.
+                                      Refund requests close 2 days before the event.
                                     </p>
-                                  )
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCancelRegistration(reg.id)}
-                                    disabled={isChoiceBusy}
-                                    className="w-full py-2.5 bg-rose-50/80 hover:bg-rose-100 disabled:opacity-60 text-rose-700 border border-rose-200/80 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 dark:text-rose-300 dark:border-rose-900/60 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
-                                  >
-                                    Cancel Registration
-                                  </button>
-                                )}
+                                  ))}
+                                <button
+                                  type="button"
+                                  onClick={() => handleCancelRegistration(reg.id)}
+                                  disabled={isChoiceBusy}
+                                  className="w-full py-2.5 bg-rose-50/80 hover:bg-rose-100 disabled:opacity-60 text-rose-700 border border-rose-200/80 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 dark:text-rose-300 dark:border-rose-900/60 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
+                                >
+                                  Cancel Registration
+                                </button>
                               </>
                             )}
                             {canMarkPresent && (
@@ -1791,7 +1785,7 @@ export default function TouristDashboardPage() {
                                 disabled={busyCheckInId === reg.id}
                                 className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
                               >
-                                {busyCheckInId === reg.id ? "Saving..." : "Mark as Present"}
+                                {busyCheckInId === reg.id ? "Saving..." : "Mark Your Attendance"}
                               </button>
                             )}
                             {attendanceEligible && attendance === "confirmed" && (

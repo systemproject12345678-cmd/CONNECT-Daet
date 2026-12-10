@@ -10,7 +10,13 @@ import { useFeedback } from "@/components/ui/Feedback";
 import { FilePicker } from "@/components/ui/Attachments";
 import { uploadAttachments, validateFiles } from "@/lib/eventHelpers";
 import TimePicker from "@/components/ui/TimePicker";
-import { isScheduleInPast, todayKey, PAST_SCHEDULE_MESSAGE } from "@/lib/bookingRules";
+import {
+  isScheduleInPast,
+  todayKey,
+  PAST_SCHEDULE_MESSAGE,
+  findActiveDuplicateEvent,
+  duplicateEventMessage,
+} from "@/lib/bookingRules";
 
 const PROPOSAL_SERIAL_STORAGE_KEY = "daet_proposal_serials_v1";
 
@@ -132,7 +138,7 @@ export default function SubmitProposalPage() {
         supabase.auth.getSession(),
         supabase
           .from("tourism_programs")
-          .select("id, event_name, organizer_name, venue, event_date, end_date, date, event_time, event_end_time, status")
+          .select("id, event_name, organizer_name, organizer_id, venue, event_date, end_date, date, event_time, event_end_time, status")
           .order("created_at", { ascending: false }),
       ]);
 
@@ -164,6 +170,19 @@ export default function SubmitProposalPage() {
         existingEvents
       ),
     [eventName, venue, eventDate, eventEndDate, existingEvents]
+  );
+
+  // Hard block: the same event (same name from this organizer, or same name on the same date and
+  // start time) already exists and is not completed yet. The database enforces the same rule.
+  const blockingDuplicate = useMemo(
+    () =>
+      findActiveDuplicateEvent(existingEvents, {
+        event_name: eventName,
+        event_date: eventDate,
+        event_time: eventTime,
+        organizer_id: isOrganizer && sessionUser ? sessionUser.id : null,
+      }),
+    [existingEvents, eventName, eventDate, eventTime, isOrganizer, sessionUser]
   );
 
   const bannerPreviews = useMemo(() => {
@@ -227,6 +246,21 @@ export default function SubmitProposalPage() {
         return notify("Please add the online payment details (for example your GCash number) or complete the bank payment details.");
       }
     }
+
+    if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate));
+
+    // Re-check against the latest list right before saving - another proposal may have just been made.
+    const { data: latestSameName } = await supabase
+      .from("tourism_programs")
+      .select("id, event_name, organizer_id, event_date, end_date, event_time, event_end_time, status")
+      .ilike("event_name", eventName.trim());
+    const liveDuplicate = findActiveDuplicateEvent(latestSameName || [], {
+      event_name: eventName,
+      event_date: eventDate,
+      event_time: eventTime,
+      organizer_id: isOrganizer && sessionUser ? sessionUser.id : null,
+    });
+    if (liveDuplicate) return notify(duplicateEventMessage(liveDuplicate));
 
     if (duplicateWarnings.length > 0) {
       const summary = duplicateWarnings
@@ -567,6 +601,11 @@ export default function SubmitProposalPage() {
                 />
               </div>
             </div>
+            {blockingDuplicate && (
+              <p role="alert" className="text-[11px] text-red-600 font-bold -mt-3">
+                {duplicateEventMessage(blockingDuplicate)}
+              </p>
+            )}
             {minDate && eventDate && isScheduleInPast(eventDate, eventTime || "23:59") && (
               <p role="alert" className="text-[11px] text-red-600 font-bold -mt-3">
                 Backdated events are not allowed. {PAST_SCHEDULE_MESSAGE}
