@@ -51,8 +51,7 @@ export default function SiteHeader() {
               </Link>
             );
           })}
-          {checked &&
-            (account ? (
+          {checked && account && (
               <>
                 <Link
                   href={account.home}
@@ -69,18 +68,7 @@ export default function SiteHeader() {
                   Sign out
                 </button>
               </>
-            ) : (
-              <Link
-                href="/login"
-                className={`text-sm font-bold transition-colors ${
-                  pathname === "/login"
-                    ? "text-slate-900 dark:text-slate-100"
-                    : "text-stone-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
-                }`}
-              >
-                Sign in
-              </Link>
-            ))}
+          )}
         </nav>
 
         <button
@@ -118,8 +106,7 @@ export default function SiteHeader() {
                 </Link>
               );
             })}
-            {checked &&
-              (account ? (
+            {checked && account && (
                 <>
                   <Link
                     href={account.home}
@@ -139,15 +126,7 @@ export default function SiteHeader() {
                     Sign out
                   </button>
                 </>
-              ) : (
-                <Link
-                  href="/login"
-                  onClick={() => setIsMobileMenuOpen(false)}
-                  className="block px-4 py-3 rounded-xl text-sm font-bold text-slate-600 hover:bg-stone-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
-                >
-                  Sign in
-                </Link>
-              ))}
+            )}
           </nav>
         </div>
       )}
