@@ -9,11 +9,25 @@ import { useFeedback } from "@/components/ui/Feedback";
 import DashboardShell from "@/components/ui/DashboardShell";
 import { AttachmentList, FilePicker } from "@/components/ui/Attachments";
 import { ImageCarousel } from "@/components/ui/ImageCarousel";
-import { uploadAttachments, validateFiles, peso, regState, getImageList } from "@/lib/eventHelpers";
+import { uploadAttachments, validateFiles, peso, regState, getImageList, resolveFileUrl } from "@/lib/eventHelpers";
 import { withLiveStatus, useNow, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TimePicker from "@/components/ui/TimePicker";
+import {
+  isScheduleInPast,
+  isWithinRescheduleDeadline,
+  findActiveDuplicateEvent,
+  duplicateEventMessage,
+  todayKey,
+  PAST_SCHEDULE_MESSAGE,
+  RESCHEDULE_CLOSED_MESSAGE,
+  bookingErrorMessage,
+} from "@/lib/bookingRules";
 import EventCalendar from "@/components/ui/EventCalendar";
 import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
+import LoadingScreen from "@/components/ui/LoadingScreen";
+import { useTabHistory } from "@/lib/useTabHistory";
+
+const ORGANIZER_TABS = ["overview", "my-events", "attendees", "calendar", "notifications", "profile", "settings"];
 
 const EVENT_THUMB =
   "relative w-full md:w-56 h-44 md:h-40 flex-shrink-0 self-start rounded-2xl overflow-hidden bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 group";
@@ -243,25 +257,19 @@ const resolveRegistrationSerial = (r) => {
   return "";
 };
 
+// Attendance is recorded only by the tourist (Mark Your Attendance on their dashboard). Organizers see it read-only.
+// Older rows may carry "Marked" / "Confirmed" from the previous two-step flow; both count as present.
 const resolveAttendanceState = (r) => {
   if (!r) return "unmarked";
   const raw = norm(r.attendance_status);
   if (
-    raw === "confirmed" ||
-    raw === "present" ||
+    ["present", "confirmed", "marked", "checked_in", "pending_confirmation"].includes(raw) ||
     r.attendance_confirmed === true ||
-    r.organizer_confirmed_attendance === true
-  ) {
-    return "confirmed";
-  }
-  if (
-    raw === "marked" ||
-    raw === "checked_in" ||
-    raw === "pending_confirmation" ||
+    r.organizer_confirmed_attendance === true ||
     r.tourist_checked_in === true ||
     Boolean(r.checked_in_at)
   ) {
-    return "marked";
+    return "confirmed";
   }
   return "unmarked";
 };
@@ -269,14 +277,8 @@ const resolveAttendanceState = (r) => {
 const attendanceBadgeMeta = (attendance) => {
   if (attendance === "confirmed") {
     return {
-      label: "Present (Confirmed)",
+      label: "Present (Self Check-In)",
       cls: "bg-emerald-50 text-emerald-800 border border-emerald-200/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70",
-    };
-  }
-  if (attendance === "marked") {
-    return {
-      label: "Tourist Checked In",
-      cls: "bg-amber-50 text-amber-800 border border-amber-300/80 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800/70",
     };
   }
   return {
@@ -465,6 +467,7 @@ export default function OrganizerDashboardPage() {
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
 
   const [activeTab, setActiveTab] = useState("overview");
+  useTabHistory(activeTab, setActiveTab, ORGANIZER_TABS);
 
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -473,16 +476,18 @@ export default function OrganizerDashboardPage() {
   const [rawEvents, setEvents] = useState([]);
   const [rawAllEvents, setAllEvents] = useState([]);
   const [eventOverrides, setEventOverrides] = useState(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = window.localStorage.getItem(EVENT_OVERRIDE_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch (e) {
-      return {};
+    // The database now stores every field, so old browser copies are discarded: they could hide
+    // later changes (for example an approved reschedule still showing as "Reschedule Requested").
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(EVENT_OVERRIDE_STORAGE_KEY);
+      } catch (e) {}
     }
+    return {};
   });
   const now = useNow(30000);
   const syncInFlightRef = useRef(false);
+  const profileLoadedRef = useRef(false);
   const isMountedRef = useRef(true);
   useEffect(() => {
     isMountedRef.current = true;
@@ -492,39 +497,28 @@ export default function OrganizerDashboardPage() {
   }, []);
   const events = useMemo(
     () =>
-      rawEvents.map((e) => {
-        const ov = eventOverrides[String(e.id)];
-        return withLiveStatus(ov ? { ...e, ...ov } : e, now);
-      }),
-    [rawEvents, eventOverrides, now]
+      rawEvents.map((e) => withLiveStatus(e, now)),
+    [rawEvents, now]
   );
   const allEvents = useMemo(
     () =>
-      rawAllEvents.map((e) => {
-        const ov = eventOverrides[String(e.id)];
-        return withLiveStatus(ov ? { ...e, ...ov } : e, now);
-      }),
-    [rawAllEvents, eventOverrides, now]
+      rawAllEvents.map((e) => withLiveStatus(e, now)),
+    [rawAllEvents, now]
   );
 
   const [rawAttendees, setAttendees] = useState([]);
   const [regOverrides, setRegOverrides] = useState(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const saved = window.localStorage.getItem(REG_OVERRIDE_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch (e) {
-      return {};
+    // The database now stores every field, so old browser copies are discarded: they could hide
+    // later changes (for example an approved reschedule still showing as "Reschedule Requested").
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(REG_OVERRIDE_STORAGE_KEY);
+      } catch (e) {}
     }
+    return {};
   });
-  const attendees = useMemo(
-    () =>
-      rawAttendees.map((a) => {
-        const ov = regOverrides[String(a.id)];
-        return ov ? { ...a, ...ov } : a;
-      }),
-    [rawAttendees, regOverrides]
-  );
+  // Bookings are shown exactly as the database has them.
+  const attendees = rawAttendees;
   const [interestedByEvent, setInterestedByEvent] = useState({});
   const [viewingTeam, setViewingTeam] = useState(null);
   const [calendarSelectedEvent, setCalendarSelectedEvent] = useState(null);
@@ -666,21 +660,31 @@ export default function OrganizerDashboardPage() {
   const fetchData = async (silent = false) => {
     if (silent && syncInFlightRef.current) return;
     syncInFlightRef.current = true;
+    let keepLoading = false;
     try {
       const { data: { session } } = await supabase.auth.getSession();
 
       if (!session?.user) {
-        router.push("/login");
+        router.replace("/login");
         return;
       }
 
       setUser(session.user);
 
-      const { data: userProfile } = await supabase
+      const { data: userProfile, error: profileError } = await supabase
         .from("profiles")
         .select("*")
         .eq("id", session.user.id)
         .single();
+
+      // A dropped connection is not a reason to sign out or deny access: keep the current view and try again.
+      if (profileError && !userProfile && profileError.code !== "PGRST116") {
+        console.warn("Organizer profile could not be loaded:", profileError.message);
+        keepLoading = !profileLoadedRef.current;
+        setTimeout(() => fetchData(true), 3000);
+        return;
+      }
+      profileLoadedRef.current = true;
 
       if (userProfile?.role !== "organizer") {
         alert("Access Denied: Only verified event organizers can access this portal.");
@@ -739,25 +743,34 @@ export default function OrganizerDashboardPage() {
       const freshAttendees = attendeesData || [];
       reconcileRegOverrides(freshAttendees);
       setAttendees(freshAttendees);
+    } catch (err) {
+      console.error("Organizer dashboard load error:", err);
     } finally {
       syncInFlightRef.current = false;
-      setLoading(false);
+      if (!keepLoading) setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchData().then(() => {});
 
-    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (event === "SIGNED_OUT" || !session?.user) {
-        router.push("/login");
+    // Never call Supabase directly inside this callback: it can freeze every later request
+    // (endless loading). Work that needs Supabase is started right after the callback returns.
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || (event === "INITIAL_SESSION" && !session?.user)) {
+        router.replace("/login");
         return;
       }
-      if (session.user.email) {
-        await supabase
-          .from("profiles")
-          .update({ email: session.user.email })
-          .eq("id", session.user.id);
+      const sessionUser = session?.user;
+      if (sessionUser?.email && ["INITIAL_SESSION", "SIGNED_IN", "USER_UPDATED"].includes(event)) {
+        setTimeout(() => {
+          supabase
+            .from("profiles")
+            .update({ email: sessionUser.email })
+            .eq("id", sessionUser.id)
+            .neq("email", sessionUser.email)
+            .then(() => {});
+        }, 0);
       }
     });
 
@@ -880,6 +893,8 @@ export default function OrganizerDashboardPage() {
   };
 
   const uploadSingleProfileImage = async (file, subfolder) => {
+    // ID photos stay inside the (private) profile record, like at sign-up, instead of the public bucket.
+    if (subfolder === "valid-id") return await fileToOptimizedDataUrl(file);
     try {
       const uploaded = await uploadAttachments([file], `profiles/${user.id}/${subfolder}`);
       if (Array.isArray(uploaded) && uploaded.length > 0) {
@@ -901,6 +916,12 @@ export default function OrganizerDashboardPage() {
     const cleanPhone = profileForm.contact_number.trim();
     if (cleanPhone && !/^09\d{9}$/.test(cleanPhone)) {
       return notify("Contact phone must be a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).");
+    }
+    if (cleanPhone && cleanPhone !== (profile?.contact_number || "").trim()) {
+      const { data: phoneTaken } = await supabase.rpc("daet_phone_registered", { p_phone: cleanPhone, p_exclude: user.id });
+      if (phoneTaken === true) {
+        return notify(`The contact number ${cleanPhone} is already used by another account. Please use a different number.`);
+      }
     }
 
     setProfileSaving(true);
@@ -963,6 +984,16 @@ export default function OrganizerDashboardPage() {
 
   const handleSaveEventEdit = async (e) => {
     e.preventDefault();
+    if (!editingEvent.event_date) return notify("Please choose the proposed date of the event.", "info");
+    if (isScheduleInPast(editingEvent.event_date, editingEvent.event_time || "00:00")) {
+      return notify("Backdated events are not allowed. " + PAST_SCHEDULE_MESSAGE, "info");
+    }
+    if (editingEvent.event_end_date && editingEvent.event_end_date < editingEvent.event_date) {
+      return notify("The end date cannot be earlier than the proposed date.", "info");
+    }
+    // The same event cannot exist twice until the first one is completed (also enforced by the database).
+    const blockingDuplicate = findActiveDuplicateEvent(allEvents, { ...editingEvent, organizer_id: user?.id ?? editingEvent.organizer_id });
+    if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate), "info");
     const editMatches = findDuplicateEvents(editingEvent, allEvents);
     if (editMatches.length > 0) {
       const sample = editMatches[0];
@@ -998,7 +1029,7 @@ export default function OrganizerDashboardPage() {
           image_url: finalImageUrl,
           description: editingEvent.description,
           event_date: editingEvent.event_date || null,
-          event_end_date: editingEvent.event_end_date || null,
+          end_date: editingEvent.event_end_date || editingEvent.event_date || null,
           event_time: editingEvent.event_time || null,
           event_end_time: editingEvent.event_end_time || null,
           status: "Pending",
@@ -1011,7 +1042,7 @@ export default function OrganizerDashboardPage() {
       notify("Event proposal updated and resubmitted for review.", "info");
       await fetchData();
     } catch (err) {
-      notify("Error updating event: " + err.message);
+      notify("Error updating event: " + bookingErrorMessage(err));
     } finally {
       setEditSaving(false);
     }
@@ -1085,6 +1116,10 @@ export default function OrganizerDashboardPage() {
   };
 
   const openRescheduleModal = (event) => {
+    if (isWithinRescheduleDeadline(event)) {
+      notify(RESCHEDULE_CLOSED_MESSAGE, "info");
+      return;
+    }
     const existingMeta = parseEventActionMeta(event);
     setReschedulingEvent(event);
     setRescheduleDate(event.event_date || event.date || "");
@@ -1097,11 +1132,15 @@ export default function OrganizerDashboardPage() {
 
   const handleRequestReschedule = async (e) => {
     e.preventDefault();
+    if (isWithinRescheduleDeadline(reschedulingEvent)) return notify(RESCHEDULE_CLOSED_MESSAGE, "info");
     if (!rescheduleDate) return notify("Please select the proposed new start date.", "info");
     if (rescheduleEndDate && rescheduleEndDate < rescheduleDate) {
       return notify("The proposed end date cannot be earlier than the start date.", "info");
     }
     if (!rescheduleTime) return notify("Please select the proposed new start time.", "info");
+    if (isScheduleInPast(rescheduleDate, rescheduleTime)) {
+      return notify("The proposed new schedule is in the past. " + PAST_SCHEDULE_MESSAGE, "info");
+    }
     if (rescheduleEndTime && rescheduleEndTime <= rescheduleTime) {
       return notify("The proposed end time must be later than the start time.", "info");
     }
@@ -1167,7 +1206,7 @@ export default function OrganizerDashboardPage() {
       notify("Rescheduling request submitted and awaiting admin approval.", "info");
       await fetchData();
     } catch (err) {
-      notify("Error submitting rescheduling request: " + err.message);
+      notify("Error submitting rescheduling request: " + bookingErrorMessage(err));
     } finally {
       setSubmittingAction(false);
     }
@@ -1363,60 +1402,11 @@ export default function OrganizerDashboardPage() {
     if (done) notify(`Payment confirmed. Serial ID ${generatedSerial} issued.`, "info");
   };
 
-  const moveToPending = async (reg) => {
-    const ok = await askConfirm({
-      title: "Move back to pending?",
-      message: `${reg.first_name} ${reg.last_name} will leave the official attendee list until you confirm their payment again.`,
-      confirmLabel: "Move to pending",
-      tone: "danger",
-    });
-    if (!ok) return;
-    const corePatch = { registration_status: "Pending", confirmed_at: null };
-    const done = await updateRegistration(
-      reg,
-      {
-        ...corePatch,
-        serial_id: null,
-        attendance_status: null,
-        attendance_confirmed_at: null,
-      },
-      corePatch
-    );
-    if (done) notify("Registration moved back to pending.", "info");
-  };
-
-  const confirmAttendeePresence = async (reg) => {
-    const serial = resolveRegistrationSerial(reg);
-    const ok = await askConfirm({
-      title: "Confirm attendee presence?",
-      message: `Mark ${reg.first_name} ${reg.last_name}${serial ? ` (${serial})` : ""} as officially present at this event?`,
-      confirmLabel: "Confirm present",
-    });
-    if (!ok) return;
-    const done = await updateRegistration(reg, {
-      attendance_status: "Confirmed",
-      attendance_confirmed_at: new Date().toISOString(),
-    });
-    if (done) notify("Attendee presence confirmed.", "info");
-  };
-
-  const revertAttendeePresence = async (reg) => {
-    const ok = await askConfirm({
-      title: "Reset attendance confirmation?",
-      message: `Revert ${reg.first_name} ${reg.last_name}'s confirmed attendance status?`,
-      confirmLabel: "Revert status",
-      tone: "danger",
-    });
-    if (!ok) return;
-    const nextStatus = reg.checked_in_at || reg.tourist_checked_in ? "Marked" : null;
-    const done = await updateRegistration(reg, {
-      attendance_status: nextStatus,
-      attendance_confirmed_at: null,
-    });
-    if (done) notify("Attendance confirmation reverted.", "info");
-  };
-
   const confirmRefundForAttendee = async (reg) => {
+    // Refunds are only confirmed for tourists who asked for one (Requested Refunds tab).
+    if (resolveRefundState(reg) !== "requested") {
+      return notify("This tourist has not requested a refund, so there is nothing to confirm.", "info");
+    }
     const serial = resolveRegistrationSerial(reg);
     const ok = await askConfirm({
       title: "Confirm refund successful?",
@@ -1432,7 +1422,6 @@ export default function OrganizerDashboardPage() {
     const fullPatch = {
       refund_status: "Refunded",
       refunded_at: nowIso,
-      refund_confirmed: true,
       rejection_reason: fallbackReason,
     };
     const done = await updateRegistrationWithFallback(
@@ -1472,7 +1461,6 @@ export default function OrganizerDashboardPage() {
     const patch = {
       refund_status: "Requested",
       refunded_at: null,
-      refund_confirmed: false,
       rejection_reason: fallbackReason,
     };
     const done = await updateRegistrationWithFallback(
@@ -1526,6 +1514,9 @@ export default function OrganizerDashboardPage() {
       event: matchedEvent,
     });
     setExpandedEventId(matched.event_id);
+    if (resolveRefundState(matched) === "requested") {
+      setAttendeeTabs((prev) => ({ ...prev, [matched.event_id]: "requested-refunds" }));
+    }
   };
 
   const handleRejectRegistration = async (e) => {
@@ -1600,7 +1591,6 @@ export default function OrganizerDashboardPage() {
       !isCancelledReg(a) &&
       resolveRefundState(a) !== "refunded"
   ).length;
-  const pendingAttendanceCount = approvedAttendees.filter((a) => resolveAttendanceState(a) === "marked").length;
   const pendingRefundRequestsCount = attendees.filter(
     (a) => managedEventIds.includes(String(a.event_id)) && resolveRefundState(a) === "requested"
   ).length;
@@ -1609,12 +1599,7 @@ export default function OrganizerDashboardPage() {
   const activeNotifsCount = visibleNotifications.length;
 
   if (loading) {
-    return (
-      <div className="daet-ui min-h-[60vh] flex flex-col items-center justify-center gap-3 text-sm font-semibold text-slate-500 dark:text-slate-400">
-        <div className="w-7 h-7 border-2 border-stone-300 border-t-slate-700 dark:border-slate-700 dark:border-t-slate-200 rounded-full animate-spin" />
-        <span>Authenticating organizer credentials...</span>
-      </div>
-    );
+    return <LoadingScreen label="Authenticating organizer credentials..." />;
   }
 
   return (
@@ -1633,7 +1618,7 @@ export default function OrganizerDashboardPage() {
             key: "attendees",
             label: "Attendees and payments",
             icon: "users",
-            badge: pendingPaymentCount + pendingAttendanceCount + pendingRefundRequestsCount,
+            badge: pendingPaymentCount + pendingRefundRequestsCount,
             tone: "amber",
           },
           { key: "notifications", label: "Notifications", icon: "bell", badge: activeNotifsCount > 0 ? activeNotifsCount : undefined, tone: "blue" },
@@ -1858,7 +1843,7 @@ export default function OrganizerDashboardPage() {
                             <strong className="text-slate-900 dark:text-white">Venue:</strong> {event.venue || "TBA"}
                           </span>
                           <span className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700">
-                            <strong className="text-slate-900 dark:text-white">Date:</strong> {event.event_date || "TBA"} {event.event_end_date && event.event_end_date !== event.event_date ? `to ${event.event_end_date}` : ""}
+                            <strong className="text-slate-900 dark:text-white">Date:</strong> {event.event_date || "TBA"} {(event.end_date || event.event_end_date) && (event.end_date || event.event_end_date) !== event.event_date ? `to ${event.end_date || event.event_end_date}` : ""}
                           </span>
                           <span className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700">
                             <strong className="text-slate-900 dark:text-white">Time:</strong> {formatTimeRange(event) || "TBA"}
@@ -1983,7 +1968,7 @@ export default function OrganizerDashboardPage() {
                         {isRejectedOrRevision && (
                           <button
                             onClick={() => {
-                              setEditingEvent(event);
+                              setEditingEvent({ ...event, event_end_date: event.end_date || event.event_end_date || "" });
                               setEditFiles([]);
                             }}
                             className="w-full text-center px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 text-slate-800 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-bold rounded-xl uppercase transition-all"
@@ -1994,13 +1979,26 @@ export default function OrganizerDashboardPage() {
 
                         {isApproved && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => openRescheduleModal(event)}
-                              className="w-full text-center px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 border border-stone-200/90 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl uppercase transition-all"
-                            >
-                              Request Event Rescheduling
-                            </button>
+                            {isWithinRescheduleDeadline(event, now) ? (
+                              <div className="w-full space-y-1">
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="w-full text-center px-3.5 py-2.5 bg-stone-100 border border-stone-200/90 text-slate-400 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-500 text-xs font-bold rounded-xl uppercase cursor-not-allowed"
+                                >
+                                  Rescheduling Closed
+                                </button>
+                                <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 leading-snug">{RESCHEDULE_CLOSED_MESSAGE}</p>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openRescheduleModal(event)}
+                                className="w-full text-center px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 border border-stone-200/90 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl uppercase transition-all"
+                              >
+                                Request Event Rescheduling
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => openCancelModal(event)}
@@ -2015,6 +2013,8 @@ export default function OrganizerDashboardPage() {
                           <button
                             type="button"
                             onClick={() => {
+                              // Paid events open straight on Requested Refunds, where refunds are confirmed.
+                              if (event.is_paid) setAttendeeTabs((prev) => ({ ...prev, [event.id]: "requested-refunds" }));
                               setExpandedEventId(event.id);
                               setActiveTab("attendees");
                             }}
@@ -2074,7 +2074,7 @@ export default function OrganizerDashboardPage() {
                   Event Attendees, Attendance & Refunds
                 </h1>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-semibold mt-0.5">
-                  Confirm participant payments to assign official Serial IDs, monitor attendance, and verify Serial IDs to process refunds for rescheduled or cancelled events.
+                  Confirm participant payments to assign official Serial IDs, monitor tourist self check-ins, and verify Serial IDs to process refunds for rescheduled or cancelled events.
                 </p>
               </div>
               <button
@@ -2094,7 +2094,7 @@ export default function OrganizerDashboardPage() {
                   Verify Tourist Serial ID & Confirm Refund
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                  Search a tourist's Serial ID from your conversation outside the system to verify their registration and confirm their refund.
+                  Search a tourist&apos;s Serial ID from your conversation outside the system to verify their registration and confirm their refund.
                 </p>
               </div>
 
@@ -2179,7 +2179,11 @@ export default function OrganizerDashboardPage() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
-                            {refundSt !== "refunded" ? (
+                            {refundSt === "none" ? (
+                              <span className="px-3.5 py-2 rounded-xl bg-stone-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-black uppercase text-[11px]">
+                                {matchedEv && !matchedEv.is_paid ? "Free Event — No Refund Applicable" : "No Refund Requested"}
+                              </span>
+                            ) : refundSt !== "refunded" ? (
                               matchedEv && !matchedEv.is_paid ? (
                                 <span className="px-3.5 py-2 rounded-xl bg-stone-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 font-black uppercase text-[11px]">
                                   Free Event — No Refund Applicable
@@ -2262,7 +2266,6 @@ export default function OrganizerDashboardPage() {
                   const pendingTotal = pendingCash.length + pendingOnline.length + resubmittedRegs.length;
                   const refundReqCount = requestedRefunds.length;
                   const presentCount = official.filter((a) => resolveAttendanceState(a) === "confirmed").length;
-                  const checkedInAwaitingCount = official.filter((a) => resolveAttendanceState(a) === "marked").length;
                   const showPaymentTabs = !!event.is_paid || pendingTotal + rejected.length > 0;
                   const statusLower = (event.status || "").toLowerCase();
                   const isOngoingEvent = statusLower === "ongoing";
@@ -2384,11 +2387,6 @@ export default function OrganizerDashboardPage() {
                             {refunded.length > 0 && (
                               <span className="px-2.5 py-0.5 text-[10px] font-black rounded-full uppercase bg-stone-200 text-slate-800 dark:bg-slate-800 dark:text-slate-300">
                                 {refunded.length} refunded
-                              </span>
-                            )}
-                            {checkedInAwaitingCount > 0 && (
-                              <span className="px-2.5 py-0.5 text-[10px] font-black rounded-full uppercase bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800">
-                                {checkedInAwaitingCount} checked in
                               </span>
                             )}
                           </div>
@@ -2517,8 +2515,7 @@ export default function OrganizerDashboardPage() {
                                   className={`ml-1 ${
                                     key === "resubmitted" && Number(count) > 0
                                       ? "text-violet-700 dark:text-violet-400 font-black"
-                                      : ((key.startsWith("pending") || key === "requested-refunds") && Number(count) > 0) ||
-                                        (key === "attendance" && checkedInAwaitingCount > 0)
+                                      : (key.startsWith("pending") || key === "requested-refunds") && Number(count) > 0
                                       ? "text-amber-600 dark:text-amber-400 font-black"
                                       : "text-slate-400 dark:text-slate-500 font-semibold"
                                   }`}
@@ -2536,18 +2533,15 @@ export default function OrganizerDashboardPage() {
                                   Official Event Attendance Monitor
                                 </p>
                                 <p className="text-emerald-900 dark:text-emerald-300 font-medium">
-                                  Verify Serial IDs and confirm attendance for tourists who marked themselves present on their dashboard.
+                                  Attendance is recorded by tourists themselves using Mark Your Attendance on their dashboard. This list is read-only for organizers.
                                 </p>
                               </div>
                               <div className="flex flex-wrap gap-2 text-[11px] font-black">
                                 <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
                                   Present: {presentCount}
                                 </span>
-                                <span className="px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-300">
-                                  Awaiting Confirm: {checkedInAwaitingCount}
-                                </span>
                                 <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
-                                  Not Checked In: {Math.max(0, official.length - presentCount - checkedInAwaitingCount)}
+                                  Not Checked In: {Math.max(0, official.length - presentCount)}
                                 </span>
                               </div>
                             </div>
@@ -2631,8 +2625,7 @@ export default function OrganizerDashboardPage() {
                                   className="px-3 py-2 border border-stone-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900 font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
                                 >
                                   <option value="All">All Attendance</option>
-                                  <option value="marked">Tourist Checked In</option>
-                                  <option value="confirmed">Present (Confirmed)</option>
+                                  <option value="confirmed">Present (Self Check-In)</option>
                                   <option value="unmarked">Not Checked In</option>
                                 </select>
                               )}
@@ -2752,7 +2745,7 @@ export default function OrganizerDashboardPage() {
                                             {a.payment_proof_url && (
                                               <button
                                                 type="button"
-                                                onClick={() => setViewerSrc(a.payment_proof_url)}
+                                                onClick={async () => { const src = await resolveFileUrl(a.payment_proof_url); if (src) setViewerSrc(src); else notify("This receipt could not be opened."); }}
                                                 className="block text-[10px] font-bold text-slate-700 dark:text-slate-200 underline hover:opacity-80 mt-0.5"
                                               >
                                                 View receipt
@@ -2798,7 +2791,7 @@ export default function OrganizerDashboardPage() {
                                                   Revert Refund
                                                 </button>
                                               ) : tab === "requested-refunds" ? (
-                                                (Boolean(event.is_paid) || refundState === "requested") && (
+                                                refundState === "requested" && (
                                                   <button
                                                     type="button"
                                                     onClick={() => confirmRefundForAttendee(a)}
@@ -2829,48 +2822,20 @@ export default function OrganizerDashboardPage() {
                                                   </button>
                                                 </>
                                               ) : (
-                                                <>
-                                                  {Boolean(event.is_paid) && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => confirmRefundForAttendee(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all"
-                                                    >
-                                                      Confirm Refund
-                                                    </button>
-                                                  )}
-                                                  {attendance !== "confirmed" ? (
-                                                    <button
-                                                      onClick={() => confirmAttendeePresence(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className={`px-3 py-1.5 disabled:opacity-60 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all ${
-                                                        attendance === "marked"
-                                                          ? "bg-emerald-700 hover:bg-emerald-600 text-white dark:bg-emerald-800 dark:hover:bg-emerald-700"
-                                                          : "bg-stone-700 hover:bg-stone-600 text-stone-50 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-100"
-                                                      }`}
-                                                    >
-                                                      {attendance === "marked" ? "Confirm Check-In" : "Mark Present"}
-                                                    </button>
-                                                  ) : (
-                                                    <button
-                                                      onClick={() => revertAttendeePresence(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className="px-2.5 py-1.5 bg-stone-100 hover:bg-stone-200 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-200 rounded-lg font-bold text-[10px] uppercase transition-all"
-                                                    >
-                                                      Undo Present
-                                                    </button>
-                                                  )}
-                                                  {showPaymentTabs && (
-                                                    <button
-                                                      onClick={() => moveToPending(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className="px-2.5 py-1.5 bg-amber-50/90 hover:bg-amber-100 border border-amber-200/80 text-amber-800 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 dark:border-amber-800/60 dark:text-amber-300 rounded-lg font-bold text-[10px] uppercase transition-all"
-                                                    >
-                                                      Move to pending
-                                                    </button>
-                                                  )}
-                                                </>
+                                                refundState === "requested" ? (
+                                                // Refunds are handled only in the Requested Refunds tab.
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setAttendeeTabs({ ...attendeeTabs, [event.id]: "requested-refunds" })}
+                                                  className="px-3 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all"
+                                                >
+                                                  View Refund Request
+                                                </button>
+                                              ) : (
+                                                <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">
+                                                  {event.is_paid ? "Payment confirmed" : "Registered"}
+                                                </span>
+                                              )
                                               )}
                                             </div>
                                           </td>
@@ -3314,7 +3279,7 @@ export default function OrganizerDashboardPage() {
                           Representative Valid ID
                         </p>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Upload a clear photo of the authorized representative's government-issued Valid ID.
+                          Upload a clear photo of the authorized representative&apos;s government-issued Valid ID.
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
@@ -3473,8 +3438,9 @@ export default function OrganizerDashboardPage() {
               <p><strong>Venue:</strong> {calendarSelectedEvent.venue || "TBA"}</p>
               <p>
                 <strong>Date:</strong> {calendarSelectedEvent.event_date || "TBA"}
-                {calendarSelectedEvent.event_end_date && calendarSelectedEvent.event_end_date !== calendarSelectedEvent.event_date
-                  ? ` to ${calendarSelectedEvent.event_end_date}`
+                {(calendarSelectedEvent.end_date || calendarSelectedEvent.event_end_date) &&
+                (calendarSelectedEvent.end_date || calendarSelectedEvent.event_end_date) !== calendarSelectedEvent.event_date
+                  ? ` to ${calendarSelectedEvent.end_date || calendarSelectedEvent.event_end_date}`
                   : ""}
               </p>
               <p><strong>Time:</strong> {formatTimeRange(calendarSelectedEvent) || "TBA"}</p>
@@ -3514,7 +3480,7 @@ export default function OrganizerDashboardPage() {
               <span className="text-[10px] font-black text-teal-800 dark:text-teal-300 bg-teal-100 dark:bg-teal-950/70 px-3 py-1 rounded-full uppercase tracking-wider">
                 Requirements
               </span>
-              <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">Send documents for "{requirementsEvent.event_name}"</h2>
+              <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">Send documents for &quot;{requirementsEvent.event_name}&quot;</h2>
               {requirementsEvent.approval_instructions && (
                 <p className="text-xs text-teal-900 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/40 border border-teal-100 dark:border-teal-900/60 rounded-xl p-3.5 mt-3 font-medium whitespace-pre-line">
                   <strong>Tourism Office instructions:</strong> {requirementsEvent.approval_instructions}
@@ -3669,6 +3635,7 @@ export default function OrganizerDashboardPage() {
                       <input
                         type="date"
                         required
+                        min={todayKey()}
                         value={editingEvent.event_date || ""}
                         onChange={(e) => setEditingEvent({ ...editingEvent, event_date: e.target.value })}
                         className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
@@ -3678,6 +3645,7 @@ export default function OrganizerDashboardPage() {
                       <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">End Date (optional)</label>
                       <input
                         type="date"
+                        min={editingEvent.event_date || todayKey()}
                         value={editingEvent.event_end_date || ""}
                         onChange={(e) => setEditingEvent({ ...editingEvent, event_end_date: e.target.value })}
                         className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
@@ -3732,7 +3700,7 @@ export default function OrganizerDashboardPage() {
                 Event Cancellation
               </span>
               <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">
-                Request Cancellation for "{cancelingEvent.event_name}"
+                Request Cancellation for &quot;{cancelingEvent.event_name}&quot;
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Provide your reason and contact information so registered tourists can reach out to you for refunds or inquiries. This request awaits admin approval.
@@ -3803,7 +3771,7 @@ export default function OrganizerDashboardPage() {
                 Event Rescheduling
               </span>
               <h2 className="text-xl font-black text-slate-900 dark:text-slate-100 mt-2.5">
-                Request Rescheduling for "{reschedulingEvent.event_name}"
+                Request Rescheduling for &quot;{reschedulingEvent.event_name}&quot;
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Submit your proposed new schedule, reason, and contact details for admin approval. Once approved, joined tourists will be notified and can choose to continue or request a refund.
@@ -3817,6 +3785,7 @@ export default function OrganizerDashboardPage() {
                   <input
                     type="date"
                     required
+                    min={todayKey()}
                     value={rescheduleDate}
                     onChange={(e) => setRescheduleDate(e.target.value)}
                     className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
@@ -3826,6 +3795,7 @@ export default function OrganizerDashboardPage() {
                   <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">New End Date (optional)</label>
                   <input
                     type="date"
+                    min={rescheduleDate || todayKey()}
                     value={rescheduleEndDate}
                     onChange={(e) => setRescheduleEndDate(e.target.value)}
                     className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"

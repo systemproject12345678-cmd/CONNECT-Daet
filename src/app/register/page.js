@@ -1,15 +1,14 @@
 "use client";
 
-import { useState, useRef, useMemo } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useState, useRef, useMemo } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import Button from "@/components/ui/Button";
 import { evaluatePasswordStrength } from "@/components/ui/AccountSecurityCard";
+import { normalizePhMobile, cleanPhoneTyping, PHONE_HINT } from "@/lib/bookingRules";
 
-const PH_MOBILE_REGEX = /^(09|\+639)\d{9}$/;
-
-const normalizePhoneInput = (raw) => (raw || "").replace(/[\s-]/g, "");
+const PHONE_ERROR = `Please enter a valid Philippine mobile number (${PHONE_HINT}).`;
 
 const normalizeWebsiteUrl = (raw) => {
   const trimmed = (raw || "").trim();
@@ -54,11 +53,15 @@ function PasswordEyeIcon({ open }) {
   );
 }
 
-export default function RegisterPage() {
+function RegisterPageForm() {
   const router = useRouter();
   const noticeRef = useRef(null);
+  // Blocks a second submit while the first one is still running (double clicks, Enter spam).
+  const submitLockRef = useRef(false);
 
-  const [roleTab, setRoleTab] = useState("tourist");
+  // "/register?role=organizer" (from the "Submit an event proposal" links) opens the organizer form.
+  const searchParams = useSearchParams();
+  const [roleTab, setRoleTab] = useState(() => (searchParams.get("role") === "organizer" ? "organizer" : "tourist"));
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState(null);
 
@@ -115,6 +118,7 @@ export default function RegisterPage() {
   };
 
   const handleTabChange = (nextTab) => {
+    if (loading) return;
     setRoleTab(nextTab);
     setNotice(null);
   };
@@ -140,6 +144,7 @@ export default function RegisterPage() {
 
   const handleRegister = async (e) => {
     e.preventDefault();
+    if (submitLockRef.current || loading) return;
     setNotice(null);
 
     if (!email.trim() || !password) {
@@ -156,7 +161,11 @@ export default function RegisterPage() {
       );
     }
 
-    const cleanPhone = normalizePhoneInput(contactNumber).trim();
+    // "" when left empty, null when filled in but not a valid PH mobile number.
+    const cleanPhone = normalizePhMobile(contactNumber);
+    if (cleanPhone === null) {
+      return showNotice("error", PHONE_ERROR);
+    }
 
     if (roleTab === "tourist") {
       if (!fullName.trim()) {
@@ -168,12 +177,6 @@ export default function RegisterPage() {
       if (!sex) {
         return showNotice("error", "Please select your sex / gender.");
       }
-      if (cleanPhone && !PH_MOBILE_REGEX.test(cleanPhone)) {
-        return showNotice(
-          "error",
-          "Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)."
-        );
-      }
     }
 
     let formattedWebsite = "";
@@ -182,12 +185,6 @@ export default function RegisterPage() {
         return showNotice(
           "error",
           "Organizers must fill in all required organization name, representative full name, and contact number."
-        );
-      }
-      if (!PH_MOBILE_REGEX.test(cleanPhone)) {
-        return showNotice(
-          "error",
-          "Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)."
         );
       }
       if (websiteLink.trim()) {
@@ -215,11 +212,42 @@ export default function RegisterPage() {
       );
     }
 
+    submitLockRef.current = true;
     setLoading(true);
     const cleanEmail = email.trim().toLowerCase();
     const activeFullName = roleTab === "organizer" ? organizerFullName.trim() : fullName.trim();
+    let redirecting = false;
 
     try {
+      // Stop before creating a second auth user when a profile with this email already exists.
+      // Profiles are private, so ask the database through a function that only answers yes/no.
+      const { data: emailTaken, error: existingErr } = await supabase.rpc("daet_email_registered", {
+        p_email: cleanEmail,
+      });
+      // Organizers: one account per contact number. Checked before the login is created.
+      if (roleTab === "organizer" && cleanPhone) {
+        const { data: phoneTaken, error: phoneErr } = await supabase.rpc("daet_phone_registered", {
+          p_phone: cleanPhone,
+        });
+        if (!phoneErr && phoneTaken === true) {
+          showNotice(
+            "error",
+            `The contact number ${cleanPhone} is already used by another account. Please use a different number or sign in to your existing account.`,
+            true
+          );
+          return;
+        }
+      }
+
+      if (!existingErr && emailTaken === true) {
+        showNotice(
+          "error",
+          `The email "${cleanEmail}" is already registered. Please sign in instead.`,
+          true
+        );
+        return;
+      }
+
       const { data: authData, error: authError } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
@@ -289,13 +317,19 @@ export default function RegisterPage() {
           profilePayload.logo_url = logoUrl;
         }
 
-        const { error: profileError } = await supabase.from("profiles").upsert(
-          [profilePayload],
-          { onConflict: "id" }
-        );
+        // Plain insert: a brand-new account has no profile yet, and visitors who are not
+        // signed in are only allowed to create one, not overwrite one.
+        const { error: profileError } = await supabase.from("profiles").insert([profilePayload]);
 
-        if (profileError) throw profileError;
+        if (profileError) {
+          if (profileError.code === "23505") {
+            throw new Error(`The email "${cleanEmail}" is already registered. Please sign in instead.`);
+          }
+          throw profileError;
+        }
       }
+
+      redirecting = true;
 
       if (roleTab === "organizer") {
         showNotice(
@@ -325,7 +359,11 @@ export default function RegisterPage() {
         showNotice("error", msg);
       }
     } finally {
-      setLoading(false);
+      // Stay locked while navigating away so the same registration cannot be sent twice.
+      if (!redirecting) {
+        submitLockRef.current = false;
+        setLoading(false);
+      }
     }
   };
 
@@ -576,12 +614,14 @@ export default function RegisterPage() {
                   <label className="block text-gray-600 mb-1">PHONE / CONTACT NUMBER</label>
                   <input
                     type="tel"
-                    pattern="^(09|\+639)\d{9}$"
+                    inputMode="tel"
+                    autoComplete="tel"
                     maxLength={13}
-                    title="Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)"
+                    title={`Enter a valid Philippine mobile number (${PHONE_HINT})`}
                     placeholder="09XXXXXXXXX"
                     value={contactNumber}
-                    onChange={(e) => setContactNumber(normalizePhoneInput(e.target.value))}
+                    disabled={loading}
+                    onChange={(e) => setContactNumber(cleanPhoneTyping(e.target.value))}
                     className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
                   />
                 </div>
@@ -617,7 +657,7 @@ export default function RegisterPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-gray-600 mb-1">ORGANIZER'S FULL NAME *</label>
+                  <label className="block text-gray-600 mb-1">ORGANIZER&apos;S FULL NAME *</label>
                   <input
                     type="text"
                     required
@@ -723,12 +763,14 @@ export default function RegisterPage() {
                   <input
                     type="tel"
                     required
-                    pattern="^(09|\+639)\d{9}$"
+                    inputMode="tel"
+                    autoComplete="tel"
                     maxLength={13}
-                    title="Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)"
+                    title={`Enter a valid Philippine mobile number (${PHONE_HINT})`}
                     placeholder="09XXXXXXXXX"
                     value={contactNumber}
-                    onChange={(e) => setContactNumber(normalizePhoneInput(e.target.value))}
+                    disabled={loading}
+                    onChange={(e) => setContactNumber(cleanPhoneTyping(e.target.value))}
                     className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
                   />
                 </div>
@@ -929,5 +971,13 @@ export default function RegisterPage() {
         </p>
       </div>
     </div>
+  );
+}
+// useSearchParams needs a Suspense boundary on pages that are pre-rendered.
+export default function RegisterPage() {
+  return (
+    <Suspense fallback={null}>
+      <RegisterPageForm />
+    </Suspense>
   );
 }

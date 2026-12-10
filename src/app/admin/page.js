@@ -9,10 +9,21 @@ import DashboardShell from "@/components/ui/DashboardShell";
 import EventCalendar from "@/components/ui/EventCalendar";
 import { AttachmentList, FilePicker } from "@/components/ui/Attachments";
 import { ImageCarousel } from "@/components/ui/ImageCarousel";
-import { uploadAttachments, validateFiles, peso, regState, getImageList } from "@/lib/eventHelpers";
+import { uploadAttachments, validateFiles, peso, regState, getImageList, resolveFileUrl } from "@/lib/eventHelpers";
 import { withLiveStatus, useNow, formatTime, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TeamDetails from "@/components/ui/TeamDetails";
 import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
+import { useTabHistory } from "@/lib/useTabHistory";
+
+const ADMIN_TABS = [
+  "overview",
+  "organizer-approvals",
+  "event-approvals",
+  "cancellation-requests",
+  "calendar",
+  "user-management",
+  "admin-settings",
+];
 
 const OFFICIAL_ADMIN_EMAIL = "admin.daet@gmail.com";
 
@@ -399,6 +410,7 @@ export default function UnifiedAdminDashboard() {
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
 
   const [activeTab, setActiveTab] = useState("overview");
+  useTabHistory(activeTab, setActiveTab, ADMIN_TABS);
   const [userManagementSubTab, setUserManagementSubTab] = useState("tourists");
 
   const [organizers, setOrganizers] = useState([]);
@@ -447,11 +459,12 @@ export default function UnifiedAdminDashboard() {
 
   const fetchData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
+    let keepLoading = false;
     try {
       const { data: { session } } = await supabase.auth.getSession();
 
       if (!session?.user) {
-        router.push("/login");
+        router.replace("/login");
         return;
       }
 
@@ -474,7 +487,15 @@ export default function UnifiedAdminDashboard() {
 
       const liveEmail = effectiveUser.email || "";
       const userEmail = liveEmail.toLowerCase();
-      if (profileError || (userProfile?.role !== "admin" && userEmail !== OFFICIAL_ADMIN_EMAIL.toLowerCase())) {
+      const isOfficialEmail = userEmail === OFFICIAL_ADMIN_EMAIL.toLowerCase();
+      // A dropped connection is not a reason to deny access: try again shortly instead.
+      if (profileError && !userProfile && profileError.code !== "PGRST116" && !isOfficialEmail) {
+        console.warn("Admin profile could not be loaded:", profileError.message);
+        keepLoading = !activeAdminEmailRef.current;
+        setTimeout(() => fetchDataRef.current?.(true), 3000);
+        return;
+      }
+      if (userProfile?.role !== "admin" && !isOfficialEmail) {
         alert("Access Denied: This portal is restricted to official system administrators only.");
         router.push("/organizer/dashboard");
         return;
@@ -524,9 +545,11 @@ export default function UnifiedAdminDashboard() {
     } catch (err) {
       console.error("Dashboard data load error:", err);
     } finally {
-      setLoading(false);
+      if (!keepLoading) setLoading(false);
     }
   }, [router]);
+  const fetchDataRef = useRef(fetchData);
+  fetchDataRef.current = fetchData;
 
   useEffect(() => {
     fetchData();
@@ -538,24 +561,30 @@ export default function UnifiedAdminDashboard() {
       .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => fetchData(true))
       .subscribe();
 
-    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (event === "SIGNED_OUT" || !session?.user) {
-        router.push("/login");
+    // Never call Supabase directly inside this callback: it can freeze every later request
+    // (endless loading). Work that needs Supabase is started right after the callback returns.
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || (event === "INITIAL_SESSION" && !session?.user)) {
+        router.replace("/login");
         return;
       }
+      if (!session?.user) return;
       setAdminUser(session.user);
       const latestEmail = session.user.email || "";
+      const userId = session.user.id;
       setAdminEmail((prevEmail) => {
         if (prevEmail && latestEmail && prevEmail.toLowerCase() !== latestEmail.toLowerCase()) {
-          supabase
-            .from("profiles")
-            .update({ email: latestEmail })
-            .eq("id", session.user.id)
-            .then(() => {
-              supabase.auth.signOut({ scope: "local" }).finally(() => {
-                router.push("/login");
+          setTimeout(() => {
+            supabase
+              .from("profiles")
+              .update({ email: latestEmail })
+              .eq("id", userId)
+              .then(() => {
+                supabase.auth.signOut({ scope: "local" }).finally(() => {
+                  router.replace("/login");
+                });
               });
-            });
+          }, 0);
         }
         return latestEmail;
       });
@@ -650,29 +679,9 @@ export default function UnifiedAdminDashboard() {
       const recipientIds = [...userIdSet];
       if (recipientIds.length === 0) return 0;
 
-      const nowIso = new Date().toISOString();
-      const rows = recipientIds.map((uid) => ({
-        user_id: uid,
-        event_id: event.id,
-        type,
-        title,
-        message,
-        reason: reason || null,
-        organizer_contact_info: contactInfo || null,
-        is_read: false,
-        created_at: nowIso,
-      }));
-
-      await supabase.from("notifications").insert(rows);
-
-      await supabase
-        .from("event_registrations")
-        .update({
-          event_notice_status: type,
-          event_notice_at: nowIso,
-        })
-        .eq("event_id", event.id);
-
+      // Tourists see the change on their dashboard straight from the event itself (status, new
+      // schedule and reason), so there is nothing else to store here. (The old code wrote to a
+      // "notifications" table and two booking columns that do not exist, and always failed silently.)
       return recipientIds.length;
     } catch (e) {
       return 0;
@@ -1081,8 +1090,9 @@ export default function UnifiedAdminDashboard() {
       if (Object.prototype.hasOwnProperty.call(event, "event_time")) {
         corePatch.event_time = nextTime;
       }
-      if (Object.prototype.hasOwnProperty.call(event, "event_end_date")) {
-        corePatch.event_end_date = nextEndDate;
+      // The events table stores the last day in end_date. Keep it in step with the new start date.
+      if (Object.prototype.hasOwnProperty.call(event, "end_date")) {
+        corePatch.end_date = nextEndDate && nextEndDate >= nextDate ? nextEndDate : nextDate;
       }
       if (Object.prototype.hasOwnProperty.call(event, "event_end_time")) {
         corePatch.event_end_time = nextEndTime;
@@ -1948,7 +1958,9 @@ export default function UnifiedAdminDashboard() {
                             <p><strong>Organizer Host:</strong> {event.organizer_name || "N/A"} • Venue: {event.venue || "TBA"}</p>
                             <p>
                               <strong>Current Schedule:</strong> {formatDate(event.event_date)}
-                              {event.event_end_date && event.event_end_date !== event.event_date ? ` to ${formatDate(event.event_end_date)}` : ""}
+                              {(event.end_date || event.event_end_date) && (event.end_date || event.event_end_date) !== event.event_date
+                                ? ` to ${formatDate(event.end_date || event.event_end_date)}`
+                                : ""}
                               {formatTimeRange(event) ? ` | ${formatTimeRange(event)}` : ""}
                             </p>
                             <p className="text-slate-900 dark:text-slate-100">
@@ -2594,7 +2606,7 @@ export default function UnifiedAdminDashboard() {
                             </span>
                           )}
                           {r.payment_proof_url && (
-                            <button type="button" onClick={() => setViewerSrc(getImageUrl(r.payment_proof_url))} className="text-stone-800 dark:text-stone-200 hover:underline">View receipt</button>
+                            <button type="button" onClick={async () => { const src = await resolveFileUrl(getImageUrl(r.payment_proof_url)); if (src) setViewerSrc(src); else notify("This receipt could not be opened."); }} className="text-stone-800 dark:text-stone-200 hover:underline">View receipt</button>
                           )}
                         </div>
                         <TeamDetails registration={r} onPreview={(url) => setViewerSrc(getImageUrl(url))} />

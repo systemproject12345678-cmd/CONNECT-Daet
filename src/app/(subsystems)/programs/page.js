@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -22,13 +22,55 @@ import {
   regTypeOf,
   teamMembersOf,
 } from "@/lib/eventSchedule";
+import {
+  normalizePhMobile,
+  cleanPhoneTyping,
+  PHONE_HINT,
+  countHeldSlots,
+  maxSlotsOf,
+  bookingErrorMessage,
+} from "@/lib/bookingRules";
 
 const DEFAULT_EVENT_IMAGE =
   "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=800&q=80";
 
 const PUBLIC_STATUSES = ["approved", "upcoming", "ongoing", "completed", "cancellation requested", "rescheduled"];
+// Live statuses that still accept new bookings (kept in sync with the database trigger).
+const BOOKABLE_STATUSES = ["approved", "upcoming", "ongoing", "cancellation requested", "rescheduled"];
 const PH_MOBILE_REGEX = /^09\d{9}$/;
-const sanitizePhoneInput = (value) => String(value ?? "").replace(/\D/g, "").slice(0, 11);
+// Accepts 09XXXXXXXXX and +63 / 63 forms (also pasted with spaces or dashes) and stores 09XXXXXXXXX.
+const sanitizePhoneInput = (value) => normalizePhMobile(value) || cleanPhoneTyping(value);
+
+// Pre-fills the Event Participation Form from the signed-in tourist's account details.
+// Only fields the profile actually has are returned, so nothing the tourist typed is blanked out.
+const GENDER_OPTIONS = ["Male", "Female", "Other"];
+const CIVIL_STATUS_OPTIONS = ["Single", "Married", "Widowed", "Separated"];
+const matchOption = (value, options) =>
+  options.find((o) => o.toLowerCase() === String(value ?? "").trim().toLowerCase()) || null;
+
+function profileToRegForm(profile, email) {
+  const patch = {};
+  const fullName = String(profile?.full_name ?? "").trim().replace(/\s+/g, " ");
+  if (fullName) {
+    const parts = fullName.split(" ");
+    patch.firstName = parts[0];
+    patch.lastName = parts.slice(1).join(" ");
+  }
+  const gender = matchOption(profile?.sex, GENDER_OPTIONS);
+  if (gender) patch.gender = gender;
+  const age = parseInt(profile?.age, 10);
+  if (age >= 1 && age <= 120) patch.age = String(age);
+  const civil = matchOption(profile?.civil_status, CIVIL_STATUS_OPTIONS);
+  if (civil) patch.civilStatus = civil;
+  const address = String(profile?.address ?? "").trim();
+  if (address) patch.homeAddress = address;
+  const phone = normalizePhMobile(profile?.contact_number);
+  if (phone) patch.phoneNumber = phone;
+  const mail = String(email || profile?.email || "").trim();
+  if (mail) patch.email = mail;
+  return patch;
+}
+const PHONE_FORMAT_HINT = `Enter a valid PH mobile number (${PHONE_HINT})`;
 const norm = (s) => (typeof s === "string" || typeof s === "number" ? String(s).trim().toLowerCase() : "");
 
 const readCachedRole = (userId) => {
@@ -187,6 +229,9 @@ export default function ProgramsPage() {
   const events = useMemo(() => rawEvents.map((e) => withLiveStatus(e, now)), [rawEvents, now]);
 
   const [registrations, setRegistrations] = useState([]);
+  // Slots held per event, from the database. Bookings themselves are private, so the list
+  // cannot count them from rows any more.
+  const [slotCounts, setSlotCounts] = useState({});
   const [interestedEvents, setInterestedEvents] = useState([]);
   const [fetchingEvents, setFetchingEvents] = useState(true);
   const [activeFilter, setActiveFilter] = useState("All");
@@ -224,6 +269,7 @@ export default function ProgramsPage() {
     email: "",
   });
   const [submittingReg, setSubmittingReg] = useState(false);
+  const regSubmitLockRef = useRef(false);
 
   const [teamName, setTeamName] = useState("");
   const [teamMembers, setTeamMembers] = useState([]);
@@ -306,20 +352,17 @@ export default function ProgramsPage() {
           writeCachedRole(sessionUser.id, profile.role);
           setCachedRoleState({ userId: sessionUser.id, role: norm(profile.role) });
         }
-        setRegForm((prev) => ({
-          ...prev,
-          email: sessionUser.email || "",
-          firstName: profile?.full_name ? profile.full_name.split(" ")[0] : "",
-          lastName: profile?.full_name ? profile.full_name.split(" ").slice(1).join(" ") : "",
-        }));
+        setRegForm((prev) => ({ ...prev, ...profileToRegForm(profile, sessionUser.email) }));
       }
       setLoadingProfile(false);
     };
 
     supabase.auth.getSession().then(({ data: { session } }) => loadProfile(session?.user || null));
 
+    // Supabase calls are started just after this callback returns; calling them inside it can freeze later requests.
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
-      loadProfile(session?.user || null);
+      const sessionUser = session?.user || null;
+      setTimeout(() => loadProfile(sessionUser), 0);
     });
 
     return () => {
@@ -419,15 +462,22 @@ export default function ProgramsPage() {
     async (silent = false) => {
       if (!silent) setFetchingEvents(true);
       try {
-        const [evRes, regRes] = await Promise.all([
+        const [evRes, regRes, countRes] = await Promise.all([
           supabase.from("tourism_programs").select("*").order("created_at", { ascending: false }),
-          supabase.from("event_registrations").select("*"),
+          // Only the visitor's own bookings (slot totals come from event_slot_counts). Signed-out visitors have none.
+          user?.id
+            ? supabase.from("event_registrations").select("*").eq("user_id", user.id)
+            : Promise.resolve({ data: [], error: null }),
+          supabase.rpc("event_slot_counts"),
         ]);
 
         if (evRes.error) throw evRes.error;
         setEvents((evRes.data || []).filter((e) => PUBLIC_STATUSES.includes(norm(e.status))));
         const allRegs = regRes.data || [];
         setRegistrations(allRegs);
+        if (!countRes.error) {
+          setSlotCounts(Object.fromEntries((countRes.data || []).map((c) => [String(c.event_id), Number(c.held) || 0])));
+        }
 
         if (user?.id) {
           const mine = allRegs.filter((r) => String(r.user_id) === String(user.id));
@@ -485,8 +535,11 @@ export default function ProgramsPage() {
     Boolean(resolvedRole) ||
     !loadingProfile;
 
+  // Slots held by pending, resubmitted and confirmed registrations (refunded ones free their slot).
   const getConfirmedCount = (eventId) => {
-    return registrations.filter((r) => String(r.event_id) === String(eventId) && (r.registration_status === "Confirmed" || r.registration_status === "Pending")).length;
+    const key = String(eventId);
+    if (Object.prototype.hasOwnProperty.call(slotCounts, key)) return slotCounts[key];
+    return Object.keys(slotCounts).length > 0 ? 0 : countHeldSlots(registrations, eventId);
   };
 
   const copyText = async (text, label = "Serial ID") => {
@@ -698,6 +751,8 @@ export default function ProgramsPage() {
   };
 
   const openRegistration = (event) => {
+    // Always start from the tourist's saved account details.
+    if (userProfile) setRegForm((prev) => ({ ...prev, ...profileToRegForm(userProfile, user?.email) }));
     setPayForm({ method: "cash", reference: "" });
     setProofFile([]);
     setAcceptedTC(false);
@@ -727,17 +782,43 @@ export default function ProgramsPage() {
 
   const handleRegisterSubmit = async (e) => {
     e.preventDefault();
+    // A second click / Enter while the first request is running must not create a second booking.
+    if (regSubmitLockRef.current || submittingReg) return;
     if (!acceptedTC) {
       return notify("You must read and agree to the Terms and Conditions before registering.", "info");
     }
+    regSubmitLockRef.current = true;
     setSubmittingReg(true);
 
     try {
-      const max = participatingEvent.max_slots ? parseInt(participatingEvent.max_slots, 10) : null;
-      const current = getConfirmedCount(participatingEvent.id);
-      if (max !== null && current >= max) {
-        notify("The quota limit for this event has been reached. Registration is now closed.", "info");
+      // Re-check availability against the database right before booking - the list on screen may be stale.
+      const [liveEventRes, liveCountRes] = await Promise.all([
+        supabase.from("tourism_programs").select("*").eq("id", participatingEvent.id).single(),
+        supabase.rpc("event_slot_counts"),
+      ]);
+      const liveEvent = liveEventRes.data || participatingEvent;
+      const liveStatus = norm(withLiveStatus(liveEvent, new Date()).status);
+      if (!BOOKABLE_STATUSES.includes(liveStatus)) {
+        notify(
+          liveStatus === "completed"
+            ? "This event has already been completed."
+            : "This event is no longer open for registration.",
+          "info"
+        );
         setParticipatingEvent(null);
+        fetchEvents(true);
+        return;
+      }
+
+      const max = maxSlotsOf(liveEvent);
+      const liveCount = liveCountRes.error
+        ? null
+        : (liveCountRes.data || []).find((c) => String(c.event_id) === String(liveEvent.id));
+      const current = liveCountRes.error ? getConfirmedCount(liveEvent.id) : Number(liveCount?.held) || 0;
+      if (max !== null && current >= max) {
+        notify("This event is fully booked. All available slots have been taken, so registration is now closed.", "info");
+        setParticipatingEvent(null);
+        fetchEvents(true);
         return;
       }
 
@@ -778,7 +859,7 @@ export default function ProgramsPage() {
 
       const cleanLeaderPhone = sanitizePhoneInput(regForm.phoneNumber);
       if (!PH_MOBILE_REGEX.test(cleanLeaderPhone)) {
-        notify("Please enter a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).", "info");
+        notify(`Please enter a valid Philippine mobile number (${PHONE_HINT}).`, "info");
         setSubmittingReg(false);
         return;
       }
@@ -800,7 +881,7 @@ export default function ProgramsPage() {
           }
           const cleanMemberPhone = sanitizePhoneInput(m.phoneNumber);
           if (cleanMemberPhone && !PH_MOBILE_REGEX.test(cleanMemberPhone)) {
-            notify(`Member ${i + 2}'s phone number must be a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).`, "info");
+            notify(`Member ${i + 2}'s phone number must be a valid Philippine mobile number (${PHONE_HINT}).`, "info");
             setSubmittingReg(false);
             return;
           }
@@ -833,7 +914,7 @@ export default function ProgramsPage() {
 
       let proofUrl = null;
       if (paid && isDigitalPayment && proofFile.length > 0) {
-        const [uploaded] = await uploadAttachments(proofFile, `payment-proofs/${user.id}`);
+        const [uploaded] = await uploadAttachments(proofFile, "payment-proofs", { private: true });
         proofUrl = uploaded.url;
       }
 
@@ -889,8 +970,16 @@ export default function ProgramsPage() {
       fetchEvents(true);
     } catch (err) {
       console.error("Registration submission error:", err);
-      notify("Error submitting registration: " + err.message);
+      if (String(err?.code) === "23505") {
+        // The database already holds a booking for this tourist and event.
+        setMyRegisteredIds((prev) => [...new Set([...prev, String(participatingEvent.id)])]);
+        setParticipatingEvent(null);
+        refreshUserRegistrations(user.id);
+      }
+      notify("Registration not saved: " + bookingErrorMessage(err));
+      fetchEvents(true);
     } finally {
+      regSubmitLockRef.current = false;
       setSubmittingReg(false);
     }
   };
@@ -1673,10 +1762,9 @@ export default function ProgramsPage() {
                     <label className="block text-slate-600 dark:text-slate-400 mb-1">PHONE NUMBER *</label>
                     <input
                       type="tel"
-                      inputMode="numeric"
-                      pattern="09[0-9]{9}"
-                      minLength={11}
-                      maxLength={11}
+                      inputMode="tel"
+                      autoComplete="tel"
+                      maxLength={13}
                       required
                       placeholder="09XXXXXXXXX"
                       value={regForm.phoneNumber}
@@ -1685,7 +1773,7 @@ export default function ProgramsPage() {
                     />
                     {regForm.phoneNumber.length > 0 && !PH_MOBILE_REGEX.test(regForm.phoneNumber) && (
                       <p className="mt-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
-                        Enter 11 digits starting with 09 ({regForm.phoneNumber.length}/11)
+                        {PHONE_FORMAT_HINT}
                       </p>
                     )}
                   </div>
@@ -1738,10 +1826,8 @@ export default function ProgramsPage() {
                           <label className="block text-slate-600 dark:text-slate-400 mb-1">PHONE NUMBER (optional)</label>
                           <input
                             type="tel"
-                            inputMode="numeric"
-                            pattern="09[0-9]{9}"
-                            minLength={11}
-                            maxLength={11}
+                            inputMode="tel"
+                            maxLength={13}
                             placeholder="09XXXXXXXXX"
                             value={m.phoneNumber}
                             onChange={(e) => updateMember(i, { phoneNumber: sanitizePhoneInput(e.target.value) })}
@@ -1749,7 +1835,7 @@ export default function ProgramsPage() {
                           />
                           {m.phoneNumber.length > 0 && !PH_MOBILE_REGEX.test(m.phoneNumber) && (
                             <p className="mt-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
-                              Enter 11 digits starting with 09 ({m.phoneNumber.length}/11)
+                              {PHONE_FORMAT_HINT}
                             </p>
                           )}
                         </div>
@@ -1933,7 +2019,7 @@ export default function ProgramsPage() {
                       <li><strong>Forfeiture of Fees:</strong> Cancelling your registration will remove you from the official attendee and participant lists. However, cancellation does not entitle you to a refund of any registration fees or payments previously made. All payments are permanently forfeited upon cancellation.</li>
                     </ul>
                     <p className="font-bold text-slate-800 dark:text-slate-100 pt-1">5. Event Modifications & Force Majeure</p>
-                    <p>The Municipal Tourism Office of Daet and event organizers reserve the right to modify, postpone, or cancel events due to unforeseen circumstances, safety concerns, or force majeure events (such as severe weather, natural disasters, or public emergencies). In the event of a postponement or cancellation initiated by the organizer, alternative accommodations or rescheduling options may be provided at the organizer's discretion, but cash refunds remain strictly excluded.</p>
+                    <p>The Municipal Tourism Office of Daet and event organizers reserve the right to modify, postpone, or cancel events due to unforeseen circumstances, safety concerns, or force majeure events (such as severe weather, natural disasters, or public emergencies). In the event of a postponement or cancellation initiated by the organizer, alternative accommodations or rescheduling options may be provided at the organizer&apos;s discretion, but cash refunds remain strictly excluded.</p>
                   </div>
                   <label className="flex items-start gap-2 mt-2 cursor-pointer group">
                     <input type="checkbox" required checked={acceptedTC} onChange={(e) => setAcceptedTC(e.target.checked)} className="mt-0.5 accent-blue-900 dark:accent-blue-500 w-4 h-4" />
@@ -2191,7 +2277,7 @@ export default function ProgramsPage() {
                 <span className="text-[10px] font-black text-blue-900 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70 border border-blue-200/70 dark:border-blue-800/50 px-3 py-1 rounded-full uppercase">
                   Account Required
                 </span>
-                <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Join "{authRequiredEvent.event_name}"</h3>
+                <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Join &ldquo;{authRequiredEvent.event_name}&rdquo;</h3>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   To participate in this event, please log in or create a tourist account. Verified accounts can complete event registration forms.
                 </p>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -10,6 +10,13 @@ import { useFeedback } from "@/components/ui/Feedback";
 import { FilePicker } from "@/components/ui/Attachments";
 import { uploadAttachments, validateFiles } from "@/lib/eventHelpers";
 import TimePicker from "@/components/ui/TimePicker";
+import {
+  isScheduleInPast,
+  todayKey,
+  PAST_SCHEDULE_MESSAGE,
+  findActiveDuplicateEvent,
+  duplicateEventMessage,
+} from "@/lib/bookingRules";
 
 const PROPOSAL_SERIAL_STORAGE_KEY = "daet_proposal_serials_v1";
 
@@ -116,10 +123,16 @@ export default function SubmitProposalPage() {
   const [bankAccountName, setBankAccountName] = useState("");
   const [bankAccountNumber, setBankAccountNumber] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  // Set after mount so the server-rendered HTML and the browser agree (time zones differ).
+  const [minDate, setMinDate] = useState("");
+  useEffect(() => setMinDate(todayKey()), []);
 
   const [sessionUser, setSessionUser] = useState(null);
   const [orgProfile, setOrgProfile] = useState(null);
   const [existingEvents, setExistingEvents] = useState([]);
+  // "checking" until we know who is signed in; then "ok" or the reason the form is not available.
+  const [access, setAccess] = useState("checking");
 
   useEffect(() => {
     const loadInitialData = async () => {
@@ -127,13 +140,16 @@ export default function SubmitProposalPage() {
         supabase.auth.getSession(),
         supabase
           .from("tourism_programs")
-          .select("id, event_name, organizer_name, venue, event_date, end_date, date, event_time, event_end_time, status")
+          .select("id, event_name, organizer_name, organizer_id, venue, event_date, end_date, date, event_time, event_end_time, status")
           .order("created_at", { ascending: false }),
       ]);
 
       setExistingEvents(programsData || []);
 
-      if (!session?.user) return;
+      if (!session?.user) {
+        setAccess("signed-out");
+        return;
+      }
       setSessionUser(session.user);
 
       const { data: profile } = await supabase
@@ -143,6 +159,8 @@ export default function SubmitProposalPage() {
         .single();
 
       setOrgProfile(profile);
+      const role = String(profile?.role || "").toLowerCase();
+      setAccess(role !== "organizer" ? "not-organizer" : profile?.status !== "Approved" ? "not-approved" : "ok");
       if (profile?.role === "organizer") {
         setOrganizerName((prev) => prev || profile.organization || profile.organizer_full_name || profile.full_name || "");
       }
@@ -159,6 +177,19 @@ export default function SubmitProposalPage() {
         existingEvents
       ),
     [eventName, venue, eventDate, eventEndDate, existingEvents]
+  );
+
+  // Hard block: the same event (same name from this organizer, or same name on the same date and
+  // start time) already exists and is not completed yet. The database enforces the same rule.
+  const blockingDuplicate = useMemo(
+    () =>
+      findActiveDuplicateEvent(existingEvents, {
+        event_name: eventName,
+        event_date: eventDate,
+        event_time: eventTime,
+        organizer_id: isOrganizer && sessionUser ? sessionUser.id : null,
+      }),
+    [existingEvents, eventName, eventDate, eventTime, isOrganizer, sessionUser]
   );
 
   const bannerPreviews = useMemo(() => {
@@ -188,6 +219,11 @@ export default function SubmitProposalPage() {
     if (eventEndDate && eventEndDate < eventDate) return notify("The end date cannot be earlier than the proposed start date.");
     if (!eventTime) return notify("Please set the start time of the event. The event status follows this date and time automatically.");
     if (eventEndTime && eventEndTime <= eventTime) return notify("The end time must be later than the start time.");
+    if (eventDate < todayKey()) return notify("Backdated events are not allowed. " + PAST_SCHEDULE_MESSAGE);
+    if (isScheduleInPast(eventDate, eventTime)) {
+      return notify("The start time you selected has already passed today. " + PAST_SCHEDULE_MESSAGE);
+    }
+    if (submitLockRef.current || submitting) return;
 
     const bannerErr = validateFiles(imageFiles);
     if (bannerErr) return notify(bannerErr);
@@ -218,6 +254,21 @@ export default function SubmitProposalPage() {
       }
     }
 
+    if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate));
+
+    // Re-check against the latest list right before saving - another proposal may have just been made.
+    const { data: latestSameName } = await supabase
+      .from("tourism_programs")
+      .select("id, event_name, organizer_id, event_date, end_date, event_time, event_end_time, status")
+      .ilike("event_name", eventName.trim());
+    const liveDuplicate = findActiveDuplicateEvent(latestSameName || [], {
+      event_name: eventName,
+      event_date: eventDate,
+      event_time: eventTime,
+      organizer_id: isOrganizer && sessionUser ? sessionUser.id : null,
+    });
+    if (liveDuplicate) return notify(duplicateEventMessage(liveDuplicate));
+
     if (duplicateWarnings.length > 0) {
       const summary = duplicateWarnings
         .slice(0, 2)
@@ -234,6 +285,10 @@ export default function SubmitProposalPage() {
       if (!proceed) return;
     }
 
+    // Re-check after the duplicate prompt - the clock may have moved past the start time.
+    if (isScheduleInPast(eventDate, eventTime)) return notify(PAST_SCHEDULE_MESSAGE);
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
 
     try {
@@ -350,9 +405,52 @@ export default function SubmitProposalPage() {
       console.error("Proposal submission error:", err);
       notify("Error submitting proposal: " + (err.message || "Unknown error"));
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
+
+  // Only approved organizers can submit proposals (the database enforces the same rule).
+  if (access !== "ok") {
+    const blocked = {
+      checking: { title: "Loading...", text: "", link: null },
+      "signed-out": {
+        title: "Sign in to submit a proposal",
+        text: "Event proposals are submitted by registered event organizers. Please sign in with your organizer account, or create one.",
+        link: { href: "/login", label: "Sign in" },
+        link2: { href: "/register?role=organizer", label: "Register as an organizer" },
+      },
+      "not-organizer": {
+        title: "Organizer accounts only",
+        text: "Only event organizers can submit event proposals. You can browse and join events from the public schedule.",
+        link: { href: "/programs", label: "Browse events" },
+      },
+      "not-approved": {
+        title: "Your organizer account is not approved yet",
+        text: "The Municipal Tourism Office is still reviewing your organizer account. You can submit proposals once it is approved.",
+        link: { href: "/pending-approval", label: "View account status" },
+      },
+    }[access];
+    return (
+      <div className="daet-ui max-w-xl mx-auto py-16 px-4 text-center space-y-4">
+        <h1 className="text-xl font-black text-slate-900 dark:text-slate-100">{blocked.title}</h1>
+        {blocked.text && <p className="text-sm text-slate-600 dark:text-slate-300">{blocked.text}</p>}
+        <div className="flex flex-wrap justify-center gap-3">
+          {blocked.link && (
+            <Link href={blocked.link.href} className="px-4 py-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white text-xs font-bold uppercase">
+              {blocked.link.label}
+            </Link>
+          )}
+          {blocked.link2 && (
+            <Link href={blocked.link2.href} className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-slate-800 text-xs font-bold uppercase">
+              {blocked.link2.label}
+            </Link>
+          )}
+        </div>
+        {feedbackUI}
+      </div>
+    );
+  }
 
   return (
     <div className="daet-ui max-w-3xl mx-auto py-10 px-4 space-y-6">
@@ -532,6 +630,7 @@ export default function SubmitProposalPage() {
                 <input
                   type="date"
                   required
+                  min={minDate || undefined}
                   value={eventDate}
                   onChange={(e) => setEventDate(e.target.value)}
                   className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
@@ -544,12 +643,23 @@ export default function SubmitProposalPage() {
                 </label>
                 <input
                   type="date"
+                  min={eventDate || minDate || undefined}
                   value={eventEndDate}
                   onChange={(e) => setEventEndDate(e.target.value)}
                   className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
                 />
               </div>
             </div>
+            {blockingDuplicate && (
+              <p role="alert" className="text-[11px] text-red-600 font-bold -mt-3">
+                {duplicateEventMessage(blockingDuplicate)}
+              </p>
+            )}
+            {minDate && eventDate && isScheduleInPast(eventDate, eventTime || "23:59") && (
+              <p role="alert" className="text-[11px] text-red-600 font-bold -mt-3">
+                Backdated events are not allowed. {PAST_SCHEDULE_MESSAGE}
+              </p>
+            )}
             <p className="text-[11px] text-gray-400 font-medium -mt-3">
               The day the event concludes. If left blank, it defaults to a single-day event ending on the Proposed Date.
             </p>
@@ -637,7 +747,7 @@ export default function SubmitProposalPage() {
               {registrationType === "interested" && (
                 <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-100 rounded-xl p-3 font-medium">
                   Once the Tourism Office approves this event, tourists will only see an <strong>Interested</strong> button on it
-                  (no "Join this event"). You will be able to see how many tourists are interested from your Organizer Dashboard, so you know how many people to expect.
+                  (no &ldquo;Join this event&rdquo;). You will be able to see how many tourists are interested from your Organizer Dashboard, so you know how many people to expect.
                 </p>
               )}
 

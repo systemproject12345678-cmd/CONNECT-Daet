@@ -24,7 +24,7 @@ export default function PendingApprovalPage() {
             Account Pending Approval
           </h1>
           <p className="text-xs text-gray-500 leading-relaxed max-w-sm mx-auto">
-            Your organizer account registration has been received and is currently under verification by the **Municipal Tourism Office**.
+            Your organizer account registration has been received and is currently under verification by the <strong>Municipal Tourism Office</strong>.
           </p>
         </div>
 

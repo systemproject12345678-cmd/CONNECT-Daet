@@ -48,13 +48,24 @@ export function getEventWindow(event) {
   const st = parseTime(event.event_time) || { h: 0, m: 0 };
   const start = new Date(y, mo, d, st.h, st.m, 0, 0);
 
+  // Multi-day events run until their end date (end_date). The end date is never before the start date.
+  let ey = y, emo = mo, ed = d;
+  const lastRaw = event?.end_date || event?.event_end_date;
+  const lm = lastRaw ? String(lastRaw).match(/^(\d{4})-(\d{2})-(\d{2})/) : null;
+  if (lm) {
+    const ly = parseInt(lm[1], 10), lmo = parseInt(lm[2], 10) - 1, ld = parseInt(lm[3], 10);
+    if (new Date(ly, lmo, ld) > new Date(y, mo, d)) {
+      ey = ly; emo = lmo; ed = ld;
+    }
+  }
+
   const en = parseTime(event.event_end_time);
   let end;
   if (en) {
-    end = new Date(y, mo, d, en.h, en.m, 0, 0);
-    if (end <= start) end = new Date(end.getTime() + 24 * 60 * 60 * 1000); // runs past midnight
+    end = new Date(ey, emo, ed, en.h, en.m, 0, 0);
+    if (end <= new Date(ey, emo, ed, st.h, st.m, 0, 0)) end = new Date(end.getTime() + 24 * 60 * 60 * 1000); // runs past midnight
   } else {
-    end = new Date(y, mo, d, 23, 59, 59, 999); // no end time: the event lasts until the end of that day
+    end = new Date(ey, emo, ed, 23, 59, 59, 999); // no end time: the event lasts until the end of its last day
   }
   return { start, end };
 }
