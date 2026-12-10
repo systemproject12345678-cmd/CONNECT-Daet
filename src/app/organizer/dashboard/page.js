@@ -24,6 +24,10 @@ import {
 } from "@/lib/bookingRules";
 import EventCalendar from "@/components/ui/EventCalendar";
 import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
+import LoadingScreen from "@/components/ui/LoadingScreen";
+import { useTabHistory } from "@/lib/useTabHistory";
+
+const ORGANIZER_TABS = ["overview", "my-events", "attendees", "calendar", "notifications", "profile", "settings"];
 
 const EVENT_THUMB =
   "relative w-full md:w-56 h-44 md:h-40 flex-shrink-0 self-start rounded-2xl overflow-hidden bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 group";
@@ -463,6 +467,7 @@ export default function OrganizerDashboardPage() {
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
 
   const [activeTab, setActiveTab] = useState("overview");
+  useTabHistory(activeTab, setActiveTab, ORGANIZER_TABS);
 
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -481,6 +486,7 @@ export default function OrganizerDashboardPage() {
   });
   const now = useNow(30000);
   const syncInFlightRef = useRef(false);
+  const profileLoadedRef = useRef(false);
   const isMountedRef = useRef(true);
   useEffect(() => {
     isMountedRef.current = true;
@@ -667,21 +673,31 @@ export default function OrganizerDashboardPage() {
   const fetchData = async (silent = false) => {
     if (silent && syncInFlightRef.current) return;
     syncInFlightRef.current = true;
+    let keepLoading = false;
     try {
       const { data: { session } } = await supabase.auth.getSession();
 
       if (!session?.user) {
-        router.push("/login");
+        router.replace("/login");
         return;
       }
 
       setUser(session.user);
 
-      const { data: userProfile } = await supabase
+      const { data: userProfile, error: profileError } = await supabase
         .from("profiles")
         .select("*")
         .eq("id", session.user.id)
         .single();
+
+      // A dropped connection is not a reason to sign out or deny access: keep the current view and try again.
+      if (profileError && !userProfile && profileError.code !== "PGRST116") {
+        console.warn("Organizer profile could not be loaded:", profileError.message);
+        keepLoading = !profileLoadedRef.current;
+        setTimeout(() => fetchData(true), 3000);
+        return;
+      }
+      profileLoadedRef.current = true;
 
       if (userProfile?.role !== "organizer") {
         alert("Access Denied: Only verified event organizers can access this portal.");
@@ -740,25 +756,34 @@ export default function OrganizerDashboardPage() {
       const freshAttendees = attendeesData || [];
       reconcileRegOverrides(freshAttendees);
       setAttendees(freshAttendees);
+    } catch (err) {
+      console.error("Organizer dashboard load error:", err);
     } finally {
       syncInFlightRef.current = false;
-      setLoading(false);
+      if (!keepLoading) setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchData().then(() => {});
 
-    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (event === "SIGNED_OUT" || !session?.user) {
-        router.push("/login");
+    // Never call Supabase directly inside this callback: it can freeze every later request
+    // (endless loading). Work that needs Supabase is started right after the callback returns.
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || (event === "INITIAL_SESSION" && !session?.user)) {
+        router.replace("/login");
         return;
       }
-      if (session.user.email) {
-        await supabase
-          .from("profiles")
-          .update({ email: session.user.email })
-          .eq("id", session.user.id);
+      const sessionUser = session?.user;
+      if (sessionUser?.email && ["INITIAL_SESSION", "SIGNED_IN", "USER_UPDATED"].includes(event)) {
+        setTimeout(() => {
+          supabase
+            .from("profiles")
+            .update({ email: sessionUser.email })
+            .eq("id", sessionUser.id)
+            .neq("email", sessionUser.email)
+            .then(() => {});
+        }, 0);
       }
     });
 
@@ -1017,7 +1042,7 @@ export default function OrganizerDashboardPage() {
           image_url: finalImageUrl,
           description: editingEvent.description,
           event_date: editingEvent.event_date || null,
-          event_end_date: editingEvent.event_end_date || null,
+          end_date: editingEvent.event_end_date || editingEvent.event_date || null,
           event_time: editingEvent.event_time || null,
           event_end_time: editingEvent.event_end_time || null,
           status: "Pending",
@@ -1589,12 +1614,7 @@ export default function OrganizerDashboardPage() {
   const activeNotifsCount = visibleNotifications.length;
 
   if (loading) {
-    return (
-      <div className="daet-ui min-h-[60vh] flex flex-col items-center justify-center gap-3 text-sm font-semibold text-slate-500 dark:text-slate-400">
-        <div className="w-7 h-7 border-2 border-stone-300 border-t-slate-700 dark:border-slate-700 dark:border-t-slate-200 rounded-full animate-spin" />
-        <span>Authenticating organizer credentials...</span>
-      </div>
-    );
+    return <LoadingScreen label="Authenticating organizer credentials..." />;
   }
 
   return (
@@ -1838,7 +1858,7 @@ export default function OrganizerDashboardPage() {
                             <strong className="text-slate-900 dark:text-white">Venue:</strong> {event.venue || "TBA"}
                           </span>
                           <span className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700">
-                            <strong className="text-slate-900 dark:text-white">Date:</strong> {event.event_date || "TBA"} {event.event_end_date && event.event_end_date !== event.event_date ? `to ${event.event_end_date}` : ""}
+                            <strong className="text-slate-900 dark:text-white">Date:</strong> {event.event_date || "TBA"} {(event.end_date || event.event_end_date) && (event.end_date || event.event_end_date) !== event.event_date ? `to ${event.end_date || event.event_end_date}` : ""}
                           </span>
                           <span className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700">
                             <strong className="text-slate-900 dark:text-white">Time:</strong> {formatTimeRange(event) || "TBA"}
@@ -1963,7 +1983,7 @@ export default function OrganizerDashboardPage() {
                         {isRejectedOrRevision && (
                           <button
                             onClick={() => {
-                              setEditingEvent(event);
+                              setEditingEvent({ ...event, event_end_date: event.end_date || event.event_end_date || "" });
                               setEditFiles([]);
                             }}
                             className="w-full text-center px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 text-slate-800 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-bold rounded-xl uppercase transition-all"
@@ -3433,8 +3453,9 @@ export default function OrganizerDashboardPage() {
               <p><strong>Venue:</strong> {calendarSelectedEvent.venue || "TBA"}</p>
               <p>
                 <strong>Date:</strong> {calendarSelectedEvent.event_date || "TBA"}
-                {calendarSelectedEvent.event_end_date && calendarSelectedEvent.event_end_date !== calendarSelectedEvent.event_date
-                  ? ` to ${calendarSelectedEvent.event_end_date}`
+                {(calendarSelectedEvent.end_date || calendarSelectedEvent.event_end_date) &&
+                (calendarSelectedEvent.end_date || calendarSelectedEvent.event_end_date) !== calendarSelectedEvent.event_date
+                  ? ` to ${calendarSelectedEvent.end_date || calendarSelectedEvent.event_end_date}`
                   : ""}
               </p>
               <p><strong>Time:</strong> {formatTimeRange(calendarSelectedEvent) || "TBA"}</p>

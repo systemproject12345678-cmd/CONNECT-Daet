@@ -175,10 +175,15 @@ export default function AccountSecurityCard({
     const verifyLiveSession = async () => {
       if (redirectingRef.current || saving) return;
       const { data, error } = await supabase.auth.getUser();
-      if (error || !data?.user) {
+      // Only a definite "this session is no longer valid" answer signs the user out.
+      // Network hiccups (offline, timeouts, server busy) leave the session alone.
+      const sessionGone =
+        error && (error.status === 401 || error.status === 403 || error.name === "AuthSessionMissingError");
+      if (sessionGone || (!error && !data?.user)) {
         await forceRedirectToLogin("session-ended", "local");
         return;
       }
+      if (error || !data?.user) return;
       const liveEmail = (data.user.email || "").trim().toLowerCase();
       if (initialEmailRef.current && liveEmail && liveEmail !== initialEmailRef.current) {
         setStatusBanner({
@@ -194,13 +199,15 @@ export default function AccountSecurityCard({
 
     const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
       if (redirectingRef.current) return;
-      if (event === "SIGNED_OUT" || !session?.user) {
-        forceRedirectToLogin("signed-out", "local");
+      if (event === "SIGNED_OUT") {
+        // Supabase must not be called inside this callback, so the redirect starts right after it.
+        setTimeout(() => forceRedirectToLogin("signed-out", "local"), 0);
         return;
       }
+      if (!session?.user) return;
       const eventEmail = (session.user.email || "").trim().toLowerCase();
       if (initialEmailRef.current && eventEmail && eventEmail !== initialEmailRef.current && !saving) {
-        forceRedirectToLogin("email-confirmed", "local");
+        setTimeout(() => forceRedirectToLogin("email-confirmed", "local"), 0);
       }
     });
 

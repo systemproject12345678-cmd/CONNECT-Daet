@@ -31,6 +31,10 @@ import {
   REFUND_CLOSED_MESSAGE,
   bookingErrorMessage,
 } from "@/lib/bookingRules";
+import LoadingScreen from "@/components/ui/LoadingScreen";
+import { useTabHistory } from "@/lib/useTabHistory";
+
+const TOURIST_TABS = ["my-events", "interested", "calendar", "notifications", "account", "settings"];
 
 const EVENT_THUMB =
   "relative w-full md:w-56 h-44 md:h-40 flex-shrink-0 self-start rounded-xl overflow-hidden bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 group";
@@ -339,6 +343,7 @@ export default function TouristDashboardPage() {
   const { notify, confirm: askConfirm, feedbackUI } = useFeedback();
 
   const [activeTab, setActiveTab] = useState("my-events");
+  useTabHistory(activeTab, setActiveTab, TOURIST_TABS);
 
   const [user, setUser] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -632,7 +637,7 @@ export default function TouristDashboardPage() {
       const { data: { session } } = await supabase.auth.getSession();
 
       if (!session?.user) {
-        router.push("/login");
+        router.replace("/login");
         return;
       }
 
@@ -645,7 +650,8 @@ export default function TouristDashboardPage() {
         .eq("id", session.user.id)
         .single();
 
-      setProfile(userProfile);
+      // Keep the account details already shown if this refresh could not reach the server.
+      if (userProfile) setProfile(userProfile);
 
       const { data: allProgramsData } = await supabase
         .from("tourism_programs")
@@ -1226,12 +1232,7 @@ export default function TouristDashboardPage() {
   ];
 
   if (loading) {
-    return (
-      <div className="daet-ui min-h-[60vh] flex flex-col items-center justify-center gap-3 text-sm font-semibold text-slate-500 dark:text-slate-400">
-        <div className="w-7 h-7 border-2 border-stone-300 border-t-slate-700 dark:border-slate-700 dark:border-t-slate-200 rounded-full animate-spin" />
-        <span>Loading tourist portal...</span>
-      </div>
-    );
+    return <LoadingScreen label="Loading tourist portal..." />;
   }
 
   return (
@@ -1307,7 +1308,7 @@ export default function TouristDashboardPage() {
                   const duplicateMatches = duplicatesByEventId.get(String(reg.event_id)) || [];
                   const resolvedImg = getImageUrl(event.image_url);
                   const startDateVal = event.event_date || event.date;
-                  const endDateVal = event.event_end_date || event.end_date;
+                  const endDateVal = [event.event_end_date || event.end_date].find((v) => v && String(v) >= String(startDateVal)) || null; // never before the start date
                   const members = teamMembersOf(reg);
                   const isChoiceBusy = busyScheduleChoiceId === reg.id;
                   const cleanRejectionNote = cleanRegRejectionReason(reg.rejection_reason);
@@ -1846,7 +1847,7 @@ export default function TouristDashboardPage() {
                 {upcomingInterested.map((ev) => {
                   const img = getImageUrl(ev.image_urls?.[0] || ev.image_url);
                   const startDateVal = ev.event_date || ev.date;
-                  const endDateVal = ev.event_end_date || ev.end_date;
+                  const endDateVal = [ev.event_end_date || ev.end_date].find((v) => v && String(v) >= String(startDateVal)) || null; // never before the start date
                   const duplicateMatches = duplicatesByEventId.get(String(ev.id)) || [];
 
                   return (
@@ -2385,7 +2386,7 @@ export default function TouristDashboardPage() {
       {calendarSelectedEvent && (() => {
         const img = getImageUrl(calendarSelectedEvent.image_urls?.[0] || calendarSelectedEvent.image_url);
         const startDateVal = calendarSelectedEvent.event_date || calendarSelectedEvent.date;
-        const endDateVal = calendarSelectedEvent.event_end_date || calendarSelectedEvent.end_date;
+        const endDateVal = [calendarSelectedEvent.event_end_date || calendarSelectedEvent.end_date].find((v) => v && String(v) >= String(startDateVal)) || null; // never before the start date
         const matchedReg = registrations.find((r) => String(r.event_id) === String(calendarSelectedEvent.id));
         const alreadyRegistered = Boolean(matchedReg);
         const matchedSerial = matchedReg ? resolveRegistrationSerial(matchedReg) : "";

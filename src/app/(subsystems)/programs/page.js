@@ -359,8 +359,10 @@ export default function ProgramsPage() {
 
     supabase.auth.getSession().then(({ data: { session } }) => loadProfile(session?.user || null));
 
+    // Supabase calls are started just after this callback returns; calling them inside it can freeze later requests.
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
-      loadProfile(session?.user || null);
+      const sessionUser = session?.user || null;
+      setTimeout(() => loadProfile(sessionUser), 0);
     });
 
     return () => {

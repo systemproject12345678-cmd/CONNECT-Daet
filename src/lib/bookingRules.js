@@ -86,7 +86,7 @@ export function findActiveDuplicateEvent(events, candidate, now = new Date()) {
       if (!ev || (candidate.id != null && String(ev.id) === String(candidate.id))) return false;
       if (normName(ev.event_name) !== name) return false;
       if (INACTIVE_EVENT_STATUSES.includes(String(ev.status || "").trim().toLowerCase())) return false;
-      const win = getEventWindow({ ...ev, event_date: ev.end_date || ev.event_date });
+      const win = getEventWindow(ev);
       if (win && win.end.getTime() <= now.getTime()) return false;
       const sameOrganizer = String(ev.organizer_id ?? "") === String(candidate.organizer_id ?? "");
       const sameSchedule =
