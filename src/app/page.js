@@ -1,10 +1,8 @@
 "use client";
 
-import { useState, useEffect } from "react";
 import Link from "next/link";
 import SubmitProposalLink from "@/components/ui/SubmitProposalLink";
-import { supabase } from "@/lib/supabase";
-import { useFeedback } from "@/components/ui/Feedback";
+import { useSignedInAccount } from "@/lib/useSignedInAccount";
 
 const audiences = [
   {
@@ -31,23 +29,8 @@ const steps = [
 ];
 
 export default function Home() {
-  const { notify, feedbackUI } = useFeedback();
-  const [user, setUser] = useState(null);
-
-  useEffect(() => {
-    async function checkUser() {
-      const { data: { session } } = await supabase.auth.getSession();
-      setUser(session?.user || null);
-    }
-    checkUser();
-  }, []);
-
-  const handleCreateAccountClick = (e) => {
-    if (user) {
-      e.preventDefault();
-      notify("unable to create an account you have already made an account");
-    }
-  };
+  // This browser may still be signed in from an earlier visit: offer the dashboard instead of sign-up.
+  const { account, signOut } = useSignedInAccount();
 
   return (
     <main className="daet-ui font-sans min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
@@ -68,13 +51,21 @@ export default function Home() {
                 Browse Public Events
               </Link>
               <Link
-                href="/register"
-                onClick={handleCreateAccountClick}
+                href={account ? account.home : "/register"}
                 className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-white/10 hover:bg-white/20 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 border border-white/25 dark:border-slate-700 text-white font-bold text-sm transition-all"
               >
-                Create an Account
+                {account ? "Go to My Dashboard" : "Create an Account"}
               </Link>
             </div>
+            {account && (
+              <p className="text-sm text-blue-100/90">
+                Signed in as <strong className="text-white">{account.email}</strong>
+                {" · "}
+                <button type="button" onClick={signOut} className="underline font-bold text-white hover:text-blue-200">
+                  Sign out
+                </button>
+              </p>
+            )}
           </div>
         </div>
       </section>
@@ -160,7 +151,6 @@ export default function Home() {
           </p>
         </div>
       </footer>
-      {feedbackUI}
     </main>
   );
 }
