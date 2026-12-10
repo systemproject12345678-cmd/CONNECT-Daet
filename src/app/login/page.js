@@ -3,7 +3,6 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-import { useSignedInAccount } from "@/lib/useSignedInAccount";
 import Button from "@/components/ui/Button";
 import Input from "@/components/ui/Input";
 
@@ -13,8 +12,36 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
-  // Set when this browser is still signed in; My Dashboard and Sign out are in the site header.
-  const { account: signedIn } = useSignedInAccount();
+  // Set when this browser is still signed in (for example after pressing Back from a dashboard).
+  const [signedIn, setSignedIn] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!active || !session?.user) return;
+      const { data: profile } = await supabase.from("profiles").select("role, status").eq("id", session.user.id).maybeSingle();
+      if (!active) return;
+      const role = String(profile?.role || "").toLowerCase();
+      const home =
+        role === "admin"
+          ? "/admin"
+          : profile?.status && profile.status !== "Approved"
+            ? "/pending-approval"
+            : role === "organizer"
+              ? "/organizer/dashboard"
+              : "/tourist/dashboard";
+      setSignedIn({ email: session.user.email || "", home });
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSwitchAccount = async () => {
+    await supabase.auth.signOut();
+    setSignedIn(null);
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -80,11 +107,26 @@ export default function LoginPage() {
         </div>
 
         {signedIn && (
-          <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 space-y-3 text-sm text-emerald-900">
             <p className="font-semibold">
-              You are already signed in{signedIn.email ? <> as <strong>{signedIn.email}</strong></> : null}. Use{" "}
-              <strong>My Dashboard</strong> or <strong>Sign out</strong> at the top of the page.
+              You are still signed in{signedIn.email ? <> as <strong>{signedIn.email}</strong></> : null}.
             </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => router.push(signedIn.home)}
+                className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold uppercase"
+              >
+                Go to my dashboard
+              </button>
+              <button
+                type="button"
+                onClick={handleSwitchAccount}
+                className="px-4 py-2 rounded-xl bg-white border border-emerald-200 text-emerald-800 text-xs font-bold uppercase"
+              >
+                Use a different account
+              </button>
+            </div>
           </div>
         )}
 

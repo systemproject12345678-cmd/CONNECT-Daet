@@ -2,9 +2,8 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { StarMark } from "@/components/ui/DashboardShell";
-import { useSignedInAccount } from "@/lib/useSignedInAccount";
 
 const LINKS = [
   { href: "/", label: "Home", match: (p) => p === "/" },
@@ -14,18 +13,6 @@ const LINKS = [
 export default function SiteHeader() {
   const pathname = usePathname() || "/";
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-  const router = useRouter();
-  const { account, checked, signOut: endSession } = useSignedInAccount();
-  const signOut = async () => {
-    await endSession();
-    // Pages that only make sense while signed in send the visitor home.
-    if (pathname.startsWith("/pending-approval") || pathname.startsWith("/programs/submit")) router.push("/");
-  };
-  // Dashboards have their own Log out in the sidebar, so the header shows no account buttons there.
-  const onDashboard = /^\/(admin|organizer|tourist)(\/|$)/.test(pathname);
-  const showAccount = checked && account && !onDashboard;
-  // No "My Dashboard" link on the page it points to (e.g. the pending-approval page).
-  const showDashboardLink = showAccount && pathname !== account.home;
 
   return (
     <header className="sticky top-0 z-50 w-full bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-stone-200 dark:border-slate-800 shadow-sm font-sans transition-colors">
@@ -62,26 +49,6 @@ export default function SiteHeader() {
               </Link>
             );
           })}
-          {showAccount && (
-              <>
-                {showDashboardLink && (
-                <Link
-                  href={account.home}
-                  title={account.email}
-                  className="text-sm font-bold px-4 py-2 rounded-xl bg-slate-800 text-white hover:bg-slate-700 dark:bg-slate-700 dark:hover:bg-slate-600 transition-colors"
-                >
-                  My Dashboard
-                </Link>
-                )}
-                <button
-                  type="button"
-                  onClick={signOut}
-                  className="text-sm font-bold text-stone-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200 transition-colors"
-                >
-                  Sign out
-                </button>
-              </>
-          )}
         </nav>
 
         <button
@@ -119,29 +86,6 @@ export default function SiteHeader() {
                 </Link>
               );
             })}
-            {showAccount && (
-                <>
-                  {showDashboardLink && (
-                  <Link
-                    href={account.home}
-                    onClick={() => setIsMobileMenuOpen(false)}
-                    className="block px-4 py-3 rounded-xl text-sm font-bold text-slate-600 hover:bg-stone-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
-                  >
-                    My Dashboard <span className="font-medium text-stone-400">({account.email})</span>
-                  </Link>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsMobileMenuOpen(false);
-                      signOut();
-                    }}
-                    className="block w-full text-left px-4 py-3 rounded-xl text-sm font-bold text-slate-600 hover:bg-stone-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
-                  >
-                    Sign out
-                  </button>
-                </>
-            )}
           </nav>
         </div>
       )}
