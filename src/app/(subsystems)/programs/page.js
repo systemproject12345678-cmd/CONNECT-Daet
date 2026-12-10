@@ -199,6 +199,9 @@ export default function ProgramsPage() {
   const events = useMemo(() => rawEvents.map((e) => withLiveStatus(e, now)), [rawEvents, now]);
 
   const [registrations, setRegistrations] = useState([]);
+  // Slots held per event, from the database. Bookings themselves are private, so the list
+  // cannot count them from rows any more.
+  const [slotCounts, setSlotCounts] = useState({});
   const [interestedEvents, setInterestedEvents] = useState([]);
   const [fetchingEvents, setFetchingEvents] = useState(true);
   const [activeFilter, setActiveFilter] = useState("All");
@@ -432,15 +435,19 @@ export default function ProgramsPage() {
     async (silent = false) => {
       if (!silent) setFetchingEvents(true);
       try {
-        const [evRes, regRes] = await Promise.all([
+        const [evRes, regRes, countRes] = await Promise.all([
           supabase.from("tourism_programs").select("*").order("created_at", { ascending: false }),
           supabase.from("event_registrations").select("*"),
+          supabase.rpc("event_slot_counts"),
         ]);
 
         if (evRes.error) throw evRes.error;
         setEvents((evRes.data || []).filter((e) => PUBLIC_STATUSES.includes(norm(e.status))));
         const allRegs = regRes.data || [];
         setRegistrations(allRegs);
+        if (!countRes.error) {
+          setSlotCounts(Object.fromEntries((countRes.data || []).map((c) => [String(c.event_id), Number(c.held) || 0])));
+        }
 
         if (user?.id) {
           const mine = allRegs.filter((r) => String(r.user_id) === String(user.id));
@@ -499,7 +506,11 @@ export default function ProgramsPage() {
     !loadingProfile;
 
   // Slots held by pending, resubmitted and confirmed registrations (refunded ones free their slot).
-  const getConfirmedCount = (eventId) => countHeldSlots(registrations, eventId);
+  const getConfirmedCount = (eventId) => {
+    const key = String(eventId);
+    if (Object.prototype.hasOwnProperty.call(slotCounts, key)) return slotCounts[key];
+    return Object.keys(slotCounts).length > 0 ? 0 : countHeldSlots(registrations, eventId);
+  };
 
   const copyText = async (text, label = "Serial ID") => {
     if (!text) return;
@@ -749,12 +760,9 @@ export default function ProgramsPage() {
 
     try {
       // Re-check availability against the database right before booking - the list on screen may be stale.
-      const [liveEventRes, liveRegsRes] = await Promise.all([
+      const [liveEventRes, liveCountRes] = await Promise.all([
         supabase.from("tourism_programs").select("*").eq("id", participatingEvent.id).single(),
-        supabase
-          .from("event_registrations")
-          .select("id, event_id, user_id, registration_status, refund_status")
-          .eq("event_id", participatingEvent.id),
+        supabase.rpc("event_slot_counts"),
       ]);
       const liveEvent = liveEventRes.data || participatingEvent;
       const liveStatus = norm(withLiveStatus(liveEvent, new Date()).status);
@@ -770,9 +778,11 @@ export default function ProgramsPage() {
         return;
       }
 
-      const liveRegs = liveRegsRes.error ? null : liveRegsRes.data || [];
       const max = maxSlotsOf(liveEvent);
-      const current = liveRegs ? countHeldSlots(liveRegs, liveEvent.id) : getConfirmedCount(liveEvent.id);
+      const liveCount = liveCountRes.error
+        ? null
+        : (liveCountRes.data || []).find((c) => String(c.event_id) === String(liveEvent.id));
+      const current = liveCountRes.error ? getConfirmedCount(liveEvent.id) : Number(liveCount?.held) || 0;
       if (max !== null && current >= max) {
         notify("This event is fully booked. All available slots have been taken, so registration is now closed.", "info");
         setParticipatingEvent(null);

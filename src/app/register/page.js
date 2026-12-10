@@ -218,12 +218,11 @@ export default function RegisterPage() {
 
     try {
       // Stop before creating a second auth user when a profile with this email already exists.
-      const { data: existingProfiles, error: existingErr } = await supabase
-        .from("profiles")
-        .select("id")
-        .ilike("email", cleanEmail)
-        .limit(1);
-      if (!existingErr && existingProfiles && existingProfiles.length > 0) {
+      // Profiles are private, so ask the database through a function that only answers yes/no.
+      const { data: emailTaken, error: existingErr } = await supabase.rpc("daet_email_registered", {
+        p_email: cleanEmail,
+      });
+      if (!existingErr && emailTaken === true) {
         showNotice(
           "error",
           `The email "${cleanEmail}" is already registered. Please sign in instead.`,
@@ -301,12 +300,16 @@ export default function RegisterPage() {
           profilePayload.logo_url = logoUrl;
         }
 
-        const { error: profileError } = await supabase.from("profiles").upsert(
-          [profilePayload],
-          { onConflict: "id" }
-        );
+        // Plain insert: a brand-new account has no profile yet, and visitors who are not
+        // signed in are only allowed to create one, not overwrite one.
+        const { error: profileError } = await supabase.from("profiles").insert([profilePayload]);
 
-        if (profileError) throw profileError;
+        if (profileError) {
+          if (profileError.code === "23505") {
+            throw new Error(`The email "${cleanEmail}" is already registered. Please sign in instead.`);
+          }
+          throw profileError;
+        }
       }
 
       redirecting = true;
