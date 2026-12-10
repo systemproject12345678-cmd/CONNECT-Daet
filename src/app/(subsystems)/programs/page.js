@@ -882,7 +882,7 @@ export default function ProgramsPage() {
 
       let proofUrl = null;
       if (paid && isDigitalPayment && proofFile.length > 0) {
-        const [uploaded] = await uploadAttachments(proofFile, `payment-proofs/${user.id}`);
+        const [uploaded] = await uploadAttachments(proofFile, "payment-proofs", { private: true });
         proofUrl = uploaded.url;
       }
 

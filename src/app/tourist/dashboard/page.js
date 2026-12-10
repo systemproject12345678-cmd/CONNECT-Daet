@@ -1090,7 +1090,7 @@ export default function TouristDashboardPage() {
     try {
       let proofUrl = reg.payment_proof_url || null;
       if (isDigitalPayment && resubProof.length > 0) {
-        const [uploaded] = await uploadAttachments(resubProof, `payment-proofs/${user.id}`);
+        const [uploaded] = await uploadAttachments(resubProof, "payment-proofs", { private: true });
         proofUrl = uploaded.url;
       }
 

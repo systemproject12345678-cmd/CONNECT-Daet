@@ -9,7 +9,7 @@ import DashboardShell from "@/components/ui/DashboardShell";
 import EventCalendar from "@/components/ui/EventCalendar";
 import { AttachmentList, FilePicker } from "@/components/ui/Attachments";
 import { ImageCarousel } from "@/components/ui/ImageCarousel";
-import { uploadAttachments, validateFiles, peso, regState, getImageList } from "@/lib/eventHelpers";
+import { uploadAttachments, validateFiles, peso, regState, getImageList, resolveFileUrl } from "@/lib/eventHelpers";
 import { withLiveStatus, useNow, formatTime, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TeamDetails from "@/components/ui/TeamDetails";
 import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
@@ -2594,7 +2594,7 @@ export default function UnifiedAdminDashboard() {
                             </span>
                           )}
                           {r.payment_proof_url && (
-                            <button type="button" onClick={() => setViewerSrc(getImageUrl(r.payment_proof_url))} className="text-stone-800 dark:text-stone-200 hover:underline">View receipt</button>
+                            <button type="button" onClick={async () => { const src = await resolveFileUrl(getImageUrl(r.payment_proof_url)); if (src) setViewerSrc(src); else notify("This receipt could not be opened."); }} className="text-stone-800 dark:text-stone-200 hover:underline">View receipt</button>
                           )}
                         </div>
                         <TeamDetails registration={r} onPreview={(url) => setViewerSrc(getImageUrl(url))} />

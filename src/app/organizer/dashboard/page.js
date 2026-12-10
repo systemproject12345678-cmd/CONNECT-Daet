@@ -9,7 +9,7 @@ import { useFeedback } from "@/components/ui/Feedback";
 import DashboardShell from "@/components/ui/DashboardShell";
 import { AttachmentList, FilePicker } from "@/components/ui/Attachments";
 import { ImageCarousel } from "@/components/ui/ImageCarousel";
-import { uploadAttachments, validateFiles, peso, regState, getImageList } from "@/lib/eventHelpers";
+import { uploadAttachments, validateFiles, peso, regState, getImageList, resolveFileUrl } from "@/lib/eventHelpers";
 import { withLiveStatus, useNow, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TimePicker from "@/components/ui/TimePicker";
 import {
@@ -879,6 +879,8 @@ export default function OrganizerDashboardPage() {
   };
 
   const uploadSingleProfileImage = async (file, subfolder) => {
+    // ID photos stay inside the (private) profile record, like at sign-up, instead of the public bucket.
+    if (subfolder === "valid-id") return await fileToOptimizedDataUrl(file);
     try {
       const uploaded = await uploadAttachments([file], `profiles/${user.id}/${subfolder}`);
       if (Array.isArray(uploaded) && uploaded.length > 0) {
@@ -2734,7 +2736,7 @@ export default function OrganizerDashboardPage() {
                                             {a.payment_proof_url && (
                                               <button
                                                 type="button"
-                                                onClick={() => setViewerSrc(a.payment_proof_url)}
+                                                onClick={async () => { const src = await resolveFileUrl(a.payment_proof_url); if (src) setViewerSrc(src); else notify("This receipt could not be opened."); }}
                                                 className="block text-[10px] font-bold text-slate-700 dark:text-slate-200 underline hover:opacity-80 mt-0.5"
                                               >
                                                 View receipt
