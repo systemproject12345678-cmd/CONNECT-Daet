@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { StarMark } from "@/components/ui/DashboardShell";
+import { useSignedInAccount } from "@/lib/useSignedInAccount";
 
 const LINKS = [
   { href: "/", label: "Home", match: (p) => p === "/" },
@@ -13,6 +14,7 @@ const LINKS = [
 export default function SiteHeader() {
   const pathname = usePathname() || "/";
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const { account, checked, signOut } = useSignedInAccount();
 
   return (
     <header className="sticky top-0 z-50 w-full bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-stone-200 dark:border-slate-800 shadow-sm font-sans transition-colors">
@@ -49,6 +51,36 @@ export default function SiteHeader() {
               </Link>
             );
           })}
+          {checked &&
+            (account ? (
+              <>
+                <Link
+                  href={account.home}
+                  title={account.email}
+                  className="text-sm font-bold px-4 py-2 rounded-xl bg-slate-800 text-white hover:bg-slate-700 dark:bg-slate-700 dark:hover:bg-slate-600 transition-colors"
+                >
+                  My Dashboard
+                </Link>
+                <button
+                  type="button"
+                  onClick={signOut}
+                  className="text-sm font-bold text-stone-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200 transition-colors"
+                >
+                  Sign out
+                </button>
+              </>
+            ) : (
+              <Link
+                href="/login"
+                className={`text-sm font-bold transition-colors ${
+                  pathname === "/login"
+                    ? "text-slate-900 dark:text-slate-100"
+                    : "text-stone-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                }`}
+              >
+                Sign in
+              </Link>
+            ))}
         </nav>
 
         <button
@@ -86,6 +118,36 @@ export default function SiteHeader() {
                 </Link>
               );
             })}
+            {checked &&
+              (account ? (
+                <>
+                  <Link
+                    href={account.home}
+                    onClick={() => setIsMobileMenuOpen(false)}
+                    className="block px-4 py-3 rounded-xl text-sm font-bold text-slate-600 hover:bg-stone-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
+                  >
+                    My Dashboard <span className="font-medium text-stone-400">({account.email})</span>
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      signOut();
+                    }}
+                    className="block w-full text-left px-4 py-3 rounded-xl text-sm font-bold text-slate-600 hover:bg-stone-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
+                  >
+                    Sign out
+                  </button>
+                </>
+              ) : (
+                <Link
+                  href="/login"
+                  onClick={() => setIsMobileMenuOpen(false)}
+                  className="block px-4 py-3 rounded-xl text-sm font-bold text-slate-600 hover:bg-stone-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
+                >
+                  Sign in
+                </Link>
+              ))}
           </nav>
         </div>
       )}
