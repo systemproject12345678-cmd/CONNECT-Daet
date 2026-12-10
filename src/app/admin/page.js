@@ -289,6 +289,26 @@ const eventBelongsToOrganizer = (event, org) => {
   return false;
 };
 
+const PROPOSAL_SERIAL_STORAGE_KEY = "daet_proposal_serials_v1";
+
+const readStoredProposalSerials = () => {
+  try {
+    if (typeof window === "undefined") return {};
+    const raw = window.localStorage.getItem(PROPOSAL_SERIAL_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+};
+
+const resolveProposalSerial = (event, storedSerials) => {
+  if (!event) return "";
+  if (event.serial_id) return String(event.serial_id).trim();
+  const stored = storedSerials ? storedSerials[String(event.id)] : "";
+  return stored ? String(stored).trim() : "";
+};
+
 const matchesEventFilter = (event, filter) => {
   const st = norm(event.status);
   switch (filter) {
@@ -419,6 +439,7 @@ export default function UnifiedAdminDashboard() {
   const [viewingAccount, setViewingAccount] = useState(null);
   const [viewerSrc, setViewerSrc] = useState(null);
   const [eventStatusFilter, setEventStatusFilter] = useState("All");
+  const [proposalSerialSearch, setProposalSerialSearch] = useState("");
 
   const [adminUser, setAdminUser] = useState(null);
   const [adminEmail, setAdminEmail] = useState("");
@@ -1208,10 +1229,14 @@ export default function UnifiedAdminDashboard() {
     [events]
   );
 
-  const filteredEvents = useMemo(
-    () => events.filter((e) => matchesEventFilter(e, eventStatusFilter)),
-    [events, eventStatusFilter]
-  );
+  const proposalSerialQuery = proposalSerialSearch.trim().toLowerCase();
+
+  const filteredEvents = useMemo(() => {
+    const byStatus = events.filter((e) => matchesEventFilter(e, eventStatusFilter));
+    if (!proposalSerialQuery) return byStatus;
+    const storedSerials = readStoredProposalSerials();
+    return byStatus.filter((e) => resolveProposalSerial(e, storedSerials).toLowerCase().includes(proposalSerialQuery));
+  }, [events, eventStatusFilter, proposalSerialQuery]);
 
   const totalOrganizersCount = organizers.length;
   const activePendingOrganizersCount = pendingOrganizersList.length;
@@ -1579,6 +1604,37 @@ export default function UnifiedAdminDashboard() {
               </button>
             </div>
 
+            <div className="relative">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="absolute left-4 top-1/2 -translate-y-1/2 text-stone-400 dark:text-slate-500 pointer-events-none" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <input
+                type="search"
+                value={proposalSerialSearch}
+                onChange={(e) => setProposalSerialSearch(e.target.value)}
+                placeholder="Search by Proposal Reference Serial ID (e.g. DAET-PROP-2026-1234)..."
+                aria-label="Search by Proposal Reference Serial ID"
+                spellCheck={false}
+                autoComplete="off"
+                className="w-full pl-11 pr-24 py-3 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-800 rounded-2xl text-sm font-medium text-slate-700 dark:text-slate-200 placeholder:text-stone-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-stone-800 dark:focus:ring-stone-200"
+              />
+              {proposalSerialSearch && (
+                <button
+                  type="button"
+                  onClick={() => setProposalSerialSearch("")}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-300 rounded-lg text-[10px] font-bold uppercase transition-all"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {proposalSerialQuery && (
+              <p className="text-xs text-stone-500 dark:text-slate-400 font-semibold -mt-3">
+                {filteredEvents.length} of {events.filter((e) => matchesEventFilter(e, eventStatusFilter)).length} proposals match “{proposalSerialSearch.trim()}”.
+              </p>
+            )}
+
             <div className="flex flex-wrap gap-1.5 bg-white dark:bg-slate-900 p-1.5 rounded-2xl border border-stone-200 dark:border-slate-800 w-fit max-w-full">
               {EVENT_FILTERS.map((f) => {
                 const count = events.filter((e) => matchesEventFilter(e, f)).length;
@@ -1600,6 +1656,7 @@ export default function UnifiedAdminDashboard() {
 
             <div className="grid grid-cols-1 gap-4">
               {filteredEvents.map((event) => {
+                const storedProposalSerials = readStoredProposalSerials();
                 const st = norm(event.status);
                 const isCancelled = st === "cancelled";
                 const isRescheduleReq = st === "reschedule requested";
@@ -1655,6 +1712,9 @@ export default function UnifiedAdminDashboard() {
                       <p className="text-xs text-stone-600 dark:text-slate-300 leading-relaxed">{event.description || "No description provided."}</p>
 
                       <div className="text-xs text-slate-600 dark:text-slate-300 font-semibold space-y-1 bg-stone-50 dark:bg-slate-800/70 p-3 rounded-xl">
+                        {resolveProposalSerial(event, storedProposalSerials) && (
+                          <p><strong>Proposal Serial ID:</strong> <span className="font-mono">{resolveProposalSerial(event, storedProposalSerials)}</span></p>
+                        )}
                         <p><strong>Organizer:</strong> {event.organizer_name || "N/A"}</p>
                         <p><strong>Venue Location:</strong> {event.venue || "TBA"}</p>
                         <p><strong>Proposed Date:</strong> {event.event_date || "TBA"}</p>
@@ -1790,11 +1850,13 @@ export default function UnifiedAdminDashboard() {
               ) : filteredEvents.length === 0 ? (
                 <div className="bg-white dark:bg-slate-900 p-12 rounded-2xl border border-dashed border-stone-300 dark:border-slate-700 text-center space-y-3">
                   <p className="text-stone-400 dark:text-slate-500 text-xs font-bold uppercase">
-                    No event proposals match the “{eventStatusFilter}” filter.
+                    {proposalSerialQuery
+                      ? `No event proposals match the Serial ID “${proposalSerialSearch.trim()}”${eventStatusFilter !== "All" ? ` under the “${eventStatusFilter}” filter` : ""}.`
+                      : `No event proposals match the “${eventStatusFilter}” filter.`}
                   </p>
                   <button
                     type="button"
-                    onClick={() => setEventStatusFilter("All")}
+                    onClick={() => { setEventStatusFilter("All"); setProposalSerialSearch(""); }}
                     className="px-4 py-2 bg-stone-900 hover:bg-stone-800 text-stone-50 dark:bg-stone-100 dark:hover:bg-white dark:text-stone-900 text-xs font-bold rounded-xl transition-all"
                   >
                     Show All Events

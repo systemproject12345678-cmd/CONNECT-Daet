@@ -320,11 +320,6 @@ export default function SubmitProposalPage() {
         }
       } catch (e) {}
 
-      if (isOrganizer) {
-        router.push("/organizer/dashboard");
-        return;
-      }
-
       setExistingEvents((prev) => [createdRecord, ...prev]);
       setSubmittedSerial(finalSerial);
       setSubmittedEventName(basePayload.event_name);

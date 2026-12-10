@@ -23,6 +23,22 @@ const EVENT_OVERRIDE_STORAGE_KEY = "daet_event_action_overrides_v1";
 
 const norm = (v) => (typeof v === "string" || typeof v === "number" ? String(v).trim().toLowerCase() : "");
 
+const PROPOSAL_SERIAL_STORAGE_KEY = "daet_proposal_serials_v1";
+
+const resolveProposalSerial = (event) => {
+  if (!event) return "";
+  if (event.serial_id) return String(event.serial_id).trim();
+  try {
+    if (typeof window === "undefined" || event.id == null) return "";
+    const raw = window.localStorage.getItem(PROPOSAL_SERIAL_STORAGE_KEY);
+    const store = raw ? JSON.parse(raw) : {};
+    const stored = store && typeof store === "object" ? store[String(event.id)] : "";
+    return stored ? String(stored).trim() : "";
+  } catch (e) {
+    return "";
+  }
+};
+
 const toEventDateKey = (raw) => {
   if (!raw || typeof raw === "function" || typeof raw === "object") return "";
   const match = String(raw).trim().match(/^(\d{4}-\d{2}-\d{2})/);
@@ -1850,6 +1866,12 @@ export default function OrganizerDashboardPage() {
                           <span className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700">
                             <strong className="text-slate-900 dark:text-white">Fee:</strong> {event.is_paid ? peso(event.fee_amount) : "Free"}
                           </span>
+                          {resolveProposalSerial(event) && (
+                            <span className="px-2.5 py-1 rounded-lg bg-stone-50 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700">
+                              <strong className="text-slate-900 dark:text-white">Proposal Serial ID:</strong>{" "}
+                              <span className="font-mono tracking-wide select-all">{resolveProposalSerial(event)}</span>
+                            </span>
+                          )}
                         </div>
 
                         {isRescheduleOrCancelFlow && (
@@ -2370,6 +2392,11 @@ export default function OrganizerDashboardPage() {
                               </span>
                             )}
                           </div>
+                          {resolveProposalSerial(event) && (
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              Proposal Serial ID: <strong className="font-mono tracking-wide text-slate-700 dark:text-slate-200 select-all">{resolveProposalSerial(event)}</strong>
+                            </p>
+                          )}
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             Date: <strong className="text-slate-700 dark:text-slate-200">{event.event_date || "TBA"}</strong> •{" "}
                             {regType === "interested" ? (
