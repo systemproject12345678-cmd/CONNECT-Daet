@@ -29,8 +29,8 @@ const steps = [
 ];
 
 export default function Home() {
-  // Signed in: the header has My Dashboard and Sign out, so only offer sign-up to visitors.
-  const { account, checked } = useSignedInAccount();
+  // This browser may still be signed in from an earlier visit: offer the dashboard instead of sign-up.
+  const { account, signOut } = useSignedInAccount();
 
   return (
     <main className="daet-ui font-sans min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
@@ -50,15 +50,22 @@ export default function Home() {
               >
                 Browse Public Events
               </Link>
-              {checked && !account && (
               <Link
-                href="/register"
+                href={account ? account.home : "/register"}
                 className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-white/10 hover:bg-white/20 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 border border-white/25 dark:border-slate-700 text-white font-bold text-sm transition-all"
               >
-                Create an Account
+                {account ? "Go to My Dashboard" : "Create an Account"}
               </Link>
-              )}
             </div>
+            {account && (
+              <p className="text-sm text-blue-100/90">
+                Signed in as <strong className="text-white">{account.email}</strong>
+                {" · "}
+                <button type="button" onClick={signOut} className="underline font-bold text-white hover:text-blue-200">
+                  Sign out
+                </button>
+              </p>
+            )}
           </div>
         </div>
       </section>
