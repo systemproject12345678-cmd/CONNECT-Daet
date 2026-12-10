@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -22,13 +22,25 @@ import {
   regTypeOf,
   teamMembersOf,
 } from "@/lib/eventSchedule";
+import {
+  normalizePhMobile,
+  cleanPhoneTyping,
+  PHONE_HINT,
+  countHeldSlots,
+  maxSlotsOf,
+  bookingErrorMessage,
+} from "@/lib/bookingRules";
 
 const DEFAULT_EVENT_IMAGE =
   "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&w=800&q=80";
 
 const PUBLIC_STATUSES = ["approved", "upcoming", "ongoing", "completed", "cancellation requested", "rescheduled"];
+// Live statuses that still accept new bookings (kept in sync with the database trigger).
+const BOOKABLE_STATUSES = ["approved", "upcoming", "ongoing", "cancellation requested", "rescheduled"];
 const PH_MOBILE_REGEX = /^09\d{9}$/;
-const sanitizePhoneInput = (value) => String(value ?? "").replace(/\D/g, "").slice(0, 11);
+// Accepts 09XXXXXXXXX and +63 / 63 forms (also pasted with spaces or dashes) and stores 09XXXXXXXXX.
+const sanitizePhoneInput = (value) => normalizePhMobile(value) || cleanPhoneTyping(value);
+const PHONE_FORMAT_HINT = `Enter a valid PH mobile number (${PHONE_HINT})`;
 const norm = (s) => (typeof s === "string" || typeof s === "number" ? String(s).trim().toLowerCase() : "");
 
 const readCachedRole = (userId) => {
@@ -224,6 +236,7 @@ export default function ProgramsPage() {
     email: "",
   });
   const [submittingReg, setSubmittingReg] = useState(false);
+  const regSubmitLockRef = useRef(false);
 
   const [teamName, setTeamName] = useState("");
   const [teamMembers, setTeamMembers] = useState([]);
@@ -485,9 +498,8 @@ export default function ProgramsPage() {
     Boolean(resolvedRole) ||
     !loadingProfile;
 
-  const getConfirmedCount = (eventId) => {
-    return registrations.filter((r) => String(r.event_id) === String(eventId) && (r.registration_status === "Confirmed" || r.registration_status === "Pending")).length;
-  };
+  // Slots held by pending, resubmitted and confirmed registrations (refunded ones free their slot).
+  const getConfirmedCount = (eventId) => countHeldSlots(registrations, eventId);
 
   const copyText = async (text, label = "Serial ID") => {
     if (!text) return;
@@ -727,17 +739,44 @@ export default function ProgramsPage() {
 
   const handleRegisterSubmit = async (e) => {
     e.preventDefault();
+    // A second click / Enter while the first request is running must not create a second booking.
+    if (regSubmitLockRef.current || submittingReg) return;
     if (!acceptedTC) {
       return notify("You must read and agree to the Terms and Conditions before registering.", "info");
     }
+    regSubmitLockRef.current = true;
     setSubmittingReg(true);
 
     try {
-      const max = participatingEvent.max_slots ? parseInt(participatingEvent.max_slots, 10) : null;
-      const current = getConfirmedCount(participatingEvent.id);
-      if (max !== null && current >= max) {
-        notify("The quota limit for this event has been reached. Registration is now closed.", "info");
+      // Re-check availability against the database right before booking - the list on screen may be stale.
+      const [liveEventRes, liveRegsRes] = await Promise.all([
+        supabase.from("tourism_programs").select("*").eq("id", participatingEvent.id).single(),
+        supabase
+          .from("event_registrations")
+          .select("id, event_id, user_id, registration_status, refund_status")
+          .eq("event_id", participatingEvent.id),
+      ]);
+      const liveEvent = liveEventRes.data || participatingEvent;
+      const liveStatus = norm(withLiveStatus(liveEvent, new Date()).status);
+      if (!BOOKABLE_STATUSES.includes(liveStatus)) {
+        notify(
+          liveStatus === "completed"
+            ? "This event has already been completed."
+            : "This event is no longer open for registration.",
+          "info"
+        );
         setParticipatingEvent(null);
+        fetchEvents(true);
+        return;
+      }
+
+      const liveRegs = liveRegsRes.error ? null : liveRegsRes.data || [];
+      const max = maxSlotsOf(liveEvent);
+      const current = liveRegs ? countHeldSlots(liveRegs, liveEvent.id) : getConfirmedCount(liveEvent.id);
+      if (max !== null && current >= max) {
+        notify("This event is fully booked. All available slots have been taken, so registration is now closed.", "info");
+        setParticipatingEvent(null);
+        fetchEvents(true);
         return;
       }
 
@@ -778,7 +817,7 @@ export default function ProgramsPage() {
 
       const cleanLeaderPhone = sanitizePhoneInput(regForm.phoneNumber);
       if (!PH_MOBILE_REGEX.test(cleanLeaderPhone)) {
-        notify("Please enter a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).", "info");
+        notify(`Please enter a valid Philippine mobile number (${PHONE_HINT}).`, "info");
         setSubmittingReg(false);
         return;
       }
@@ -800,7 +839,7 @@ export default function ProgramsPage() {
           }
           const cleanMemberPhone = sanitizePhoneInput(m.phoneNumber);
           if (cleanMemberPhone && !PH_MOBILE_REGEX.test(cleanMemberPhone)) {
-            notify(`Member ${i + 2}'s phone number must be a valid 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).`, "info");
+            notify(`Member ${i + 2}'s phone number must be a valid Philippine mobile number (${PHONE_HINT}).`, "info");
             setSubmittingReg(false);
             return;
           }
@@ -889,8 +928,16 @@ export default function ProgramsPage() {
       fetchEvents(true);
     } catch (err) {
       console.error("Registration submission error:", err);
-      notify("Error submitting registration: " + err.message);
+      if (String(err?.code) === "23505") {
+        // The database already holds a booking for this tourist and event.
+        setMyRegisteredIds((prev) => [...new Set([...prev, String(participatingEvent.id)])]);
+        setParticipatingEvent(null);
+        refreshUserRegistrations(user.id);
+      }
+      notify("Registration not saved: " + bookingErrorMessage(err));
+      fetchEvents(true);
     } finally {
+      regSubmitLockRef.current = false;
       setSubmittingReg(false);
     }
   };
@@ -1673,10 +1720,9 @@ export default function ProgramsPage() {
                     <label className="block text-slate-600 dark:text-slate-400 mb-1">PHONE NUMBER *</label>
                     <input
                       type="tel"
-                      inputMode="numeric"
-                      pattern="09[0-9]{9}"
-                      minLength={11}
-                      maxLength={11}
+                      inputMode="tel"
+                      autoComplete="tel"
+                      maxLength={13}
                       required
                       placeholder="09XXXXXXXXX"
                       value={regForm.phoneNumber}
@@ -1685,7 +1731,7 @@ export default function ProgramsPage() {
                     />
                     {regForm.phoneNumber.length > 0 && !PH_MOBILE_REGEX.test(regForm.phoneNumber) && (
                       <p className="mt-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
-                        Enter 11 digits starting with 09 ({regForm.phoneNumber.length}/11)
+                        {PHONE_FORMAT_HINT}
                       </p>
                     )}
                   </div>
@@ -1738,10 +1784,8 @@ export default function ProgramsPage() {
                           <label className="block text-slate-600 dark:text-slate-400 mb-1">PHONE NUMBER (optional)</label>
                           <input
                             type="tel"
-                            inputMode="numeric"
-                            pattern="09[0-9]{9}"
-                            minLength={11}
-                            maxLength={11}
+                            inputMode="tel"
+                            maxLength={13}
                             placeholder="09XXXXXXXXX"
                             value={m.phoneNumber}
                             onChange={(e) => updateMember(i, { phoneNumber: sanitizePhoneInput(e.target.value) })}
@@ -1749,7 +1793,7 @@ export default function ProgramsPage() {
                           />
                           {m.phoneNumber.length > 0 && !PH_MOBILE_REGEX.test(m.phoneNumber) && (
                             <p className="mt-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
-                              Enter 11 digits starting with 09 ({m.phoneNumber.length}/11)
+                              {PHONE_FORMAT_HINT}
                             </p>
                           )}
                         </div>

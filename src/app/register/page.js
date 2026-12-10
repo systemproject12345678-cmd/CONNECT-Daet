@@ -6,10 +6,9 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import Button from "@/components/ui/Button";
 import { evaluatePasswordStrength } from "@/components/ui/AccountSecurityCard";
+import { normalizePhMobile, cleanPhoneTyping, PHONE_HINT } from "@/lib/bookingRules";
 
-const PH_MOBILE_REGEX = /^(09|\+639)\d{9}$/;
-
-const normalizePhoneInput = (raw) => (raw || "").replace(/[\s-]/g, "");
+const PHONE_ERROR = `Please enter a valid Philippine mobile number (${PHONE_HINT}).`;
 
 const normalizeWebsiteUrl = (raw) => {
   const trimmed = (raw || "").trim();
@@ -57,6 +56,8 @@ function PasswordEyeIcon({ open }) {
 export default function RegisterPage() {
   const router = useRouter();
   const noticeRef = useRef(null);
+  // Blocks a second submit while the first one is still running (double clicks, Enter spam).
+  const submitLockRef = useRef(false);
 
   const [roleTab, setRoleTab] = useState("tourist");
   const [loading, setLoading] = useState(false);
@@ -115,6 +116,7 @@ export default function RegisterPage() {
   };
 
   const handleTabChange = (nextTab) => {
+    if (loading) return;
     setRoleTab(nextTab);
     setNotice(null);
   };
@@ -140,6 +142,7 @@ export default function RegisterPage() {
 
   const handleRegister = async (e) => {
     e.preventDefault();
+    if (submitLockRef.current || loading) return;
     setNotice(null);
 
     if (!email.trim() || !password) {
@@ -156,7 +159,11 @@ export default function RegisterPage() {
       );
     }
 
-    const cleanPhone = normalizePhoneInput(contactNumber).trim();
+    // "" when left empty, null when filled in but not a valid PH mobile number.
+    const cleanPhone = normalizePhMobile(contactNumber);
+    if (cleanPhone === null) {
+      return showNotice("error", PHONE_ERROR);
+    }
 
     if (roleTab === "tourist") {
       if (!fullName.trim()) {
@@ -168,12 +175,6 @@ export default function RegisterPage() {
       if (!sex) {
         return showNotice("error", "Please select your sex / gender.");
       }
-      if (cleanPhone && !PH_MOBILE_REGEX.test(cleanPhone)) {
-        return showNotice(
-          "error",
-          "Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)."
-        );
-      }
     }
 
     let formattedWebsite = "";
@@ -182,12 +183,6 @@ export default function RegisterPage() {
         return showNotice(
           "error",
           "Organizers must fill in all required organization name, representative full name, and contact number."
-        );
-      }
-      if (!PH_MOBILE_REGEX.test(cleanPhone)) {
-        return showNotice(
-          "error",
-          "Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)."
         );
       }
       if (websiteLink.trim()) {
@@ -215,11 +210,28 @@ export default function RegisterPage() {
       );
     }
 
+    submitLockRef.current = true;
     setLoading(true);
     const cleanEmail = email.trim().toLowerCase();
     const activeFullName = roleTab === "organizer" ? organizerFullName.trim() : fullName.trim();
+    let redirecting = false;
 
     try {
+      // Stop before creating a second auth user when a profile with this email already exists.
+      const { data: existingProfiles, error: existingErr } = await supabase
+        .from("profiles")
+        .select("id")
+        .ilike("email", cleanEmail)
+        .limit(1);
+      if (!existingErr && existingProfiles && existingProfiles.length > 0) {
+        showNotice(
+          "error",
+          `The email "${cleanEmail}" is already registered. Please sign in instead.`,
+          true
+        );
+        return;
+      }
+
       const { data: authData, error: authError } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
@@ -297,6 +309,8 @@ export default function RegisterPage() {
         if (profileError) throw profileError;
       }
 
+      redirecting = true;
+
       if (roleTab === "organizer") {
         showNotice(
           "success",
@@ -325,7 +339,11 @@ export default function RegisterPage() {
         showNotice("error", msg);
       }
     } finally {
-      setLoading(false);
+      // Stay locked while navigating away so the same registration cannot be sent twice.
+      if (!redirecting) {
+        submitLockRef.current = false;
+        setLoading(false);
+      }
     }
   };
 
@@ -576,12 +594,14 @@ export default function RegisterPage() {
                   <label className="block text-gray-600 mb-1">PHONE / CONTACT NUMBER</label>
                   <input
                     type="tel"
-                    pattern="^(09|\+639)\d{9}$"
+                    inputMode="tel"
+                    autoComplete="tel"
                     maxLength={13}
-                    title="Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)"
+                    title={`Enter a valid Philippine mobile number (${PHONE_HINT})`}
                     placeholder="09XXXXXXXXX"
                     value={contactNumber}
-                    onChange={(e) => setContactNumber(normalizePhoneInput(e.target.value))}
+                    disabled={loading}
+                    onChange={(e) => setContactNumber(cleanPhoneTyping(e.target.value))}
                     className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
                   />
                 </div>
@@ -723,12 +743,14 @@ export default function RegisterPage() {
                   <input
                     type="tel"
                     required
-                    pattern="^(09|\+639)\d{9}$"
+                    inputMode="tel"
+                    autoComplete="tel"
                     maxLength={13}
-                    title="Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)"
+                    title={`Enter a valid Philippine mobile number (${PHONE_HINT})`}
                     placeholder="09XXXXXXXXX"
                     value={contactNumber}
-                    onChange={(e) => setContactNumber(normalizePhoneInput(e.target.value))}
+                    disabled={loading}
+                    onChange={(e) => setContactNumber(cleanPhoneTyping(e.target.value))}
                     className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
                   />
                 </div>

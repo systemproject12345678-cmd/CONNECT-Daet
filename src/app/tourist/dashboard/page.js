@@ -21,14 +21,21 @@ import {
   regTypeOf,
   REG_TYPE_LABEL,
   teamMembersOf,
+  getLiveStatus,
 } from "@/lib/eventSchedule";
+import {
+  normalizePhMobile,
+  cleanPhoneTyping,
+  PHONE_HINT,
+  isWithinChangeDeadline,
+  REFUND_CLOSED_MESSAGE,
+  bookingErrorMessage,
+} from "@/lib/bookingRules";
 
 const EVENT_THUMB =
   "relative w-full md:w-56 h-44 md:h-40 flex-shrink-0 self-start rounded-xl overflow-hidden bg-stone-100 dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 group";
 
 const TOURIST_REG_OVERRIDE_KEY = "daet_tourist_reg_overrides_v1";
-const PH_MOBILE_REGEX = /^(09|\+639)\d{9}$/;
-const normalizePhoneInput = (raw) => (raw || "").replace(/[\s-]/g, "");
 
 const getImageUrl = (urlField) => {
   if (!urlField) return "";
@@ -271,27 +278,29 @@ const resolveRefundState = (r) => {
   return "none";
 };
 
+// "confirmed" once the tourist has marked themselves present (only tourists can record attendance).
+// Older rows may still say "Marked" from the previous two-step flow; it counts as present too.
 const resolveAttendanceState = (r) => {
   if (!r) return "unmarked";
   const raw = norm(r.attendance_status);
   if (
-    raw === "confirmed" ||
-    raw === "present" ||
+    ["present", "confirmed", "marked", "checked_in", "pending_confirmation"].includes(raw) ||
     r.attendance_confirmed === true ||
-    r.organizer_confirmed_attendance === true
-  ) {
-    return "confirmed";
-  }
-  if (
-    raw === "marked" ||
-    raw === "checked_in" ||
-    raw === "pending_confirmation" ||
+    r.organizer_confirmed_attendance === true ||
     r.tourist_checked_in === true ||
     Boolean(r.checked_in_at)
   ) {
-    return "marked";
+    return "confirmed";
   }
   return "unmarked";
+};
+
+// Fields that must always come from the database, never from the browser override cache.
+const SERVER_ONLY_FIELDS = ["attendance_status", "checked_in_at", "reschedule_choice", "reschedule_responded_at"];
+const stripServerOnly = (ov) => {
+  const next = { ...ov };
+  SERVER_ONLY_FIELDS.forEach((k) => delete next[k]);
+  return next;
 };
 
 const isMissingColumnError = (err) => {
@@ -348,7 +357,7 @@ export default function TouristDashboardPage() {
     () =>
       rawRegistrations.map((r) => {
         const ov = regOverrides[String(r.id)];
-        return ov ? { ...r, ...ov } : r;
+        return ov ? { ...r, ...stripServerOnly(ov) } : r;
       }),
     [rawRegistrations, regOverrides]
   );
@@ -562,7 +571,7 @@ export default function TouristDashboardPage() {
     if (!user?.id) return;
 
     const trimmedName = editProfileForm.full_name.trim();
-    const cleanPhone = normalizePhoneInput(editProfileForm.contact_number).trim();
+    const cleanPhone = normalizePhMobile(editProfileForm.contact_number);
     const parsedAge = parseInt(editProfileForm.age, 10);
 
     if (!trimmedName) {
@@ -574,8 +583,8 @@ export default function TouristDashboardPage() {
     if (!["Male", "Female"].includes(editProfileForm.sex)) {
       return notify("Please select your sex / gender.");
     }
-    if (cleanPhone && !PH_MOBILE_REGEX.test(cleanPhone)) {
-      return notify("Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX).");
+    if (cleanPhone === null) {
+      return notify(`Please enter a valid Philippine mobile number (${PHONE_HINT}).`);
     }
 
     setSavingProfile(true);
@@ -803,44 +812,94 @@ export default function TouristDashboardPage() {
     }
   };
 
+  // Reads the registration again from the database so a decision is never made on a stale screen.
+  const fetchFreshRegistration = async (regId) => {
+    const { data, error } = await supabase
+      .from("event_registrations")
+      .select("*")
+      .eq("id", regId)
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (error) throw error;
+    return data;
+  };
+
+  const applyServerRow = (row) => {
+    if (!row) return;
+    reconcileRegOverrides([row]);
+    setRegistrations((prev) => prev.map((r) => (String(r.id) === String(row.id) ? { ...r, ...row } : r)));
+  };
+
+  // A tourist answers a schedule change exactly once: continue, or request a refund.
+  const hasDecided = (r) => Boolean(resolveRescheduleChoice(r)) || resolveRefundState(r) !== "none";
+
   const handleContinueRescheduledEvent = async (reg) => {
+    if (busyScheduleChoiceId) return;
     const event = eventsMap[reg.event_id] || {};
+    if (hasDecided(reg)) {
+      notify("You have already responded to this schedule change.", "info");
+      return;
+    }
     const ok = await askConfirm({
       title: "Continue with the rescheduled date?",
-      message: `Confirm that you will still attend "${event.event_name || "this event"}" on ${formatDate(event.event_date || event.date)}${formatTimeRange(event) ? ` (${formatTimeRange(event)})` : ""}? Your Serial ID remains active.`,
+      message: `Confirm that you will still attend "${event.event_name || "this event"}" on ${formatDate(event.event_date || event.date)}${formatTimeRange(event) ? ` (${formatTimeRange(event)})` : ""}? Your Serial ID remains active. This choice is final.`,
       confirmLabel: "Yes, continue attending",
     });
     if (!ok) return;
 
     setBusyScheduleChoiceId(reg.id);
-    const patch = {
-      reschedule_choice: "continued",
-      reschedule_responded_at: new Date().toISOString(),
-    };
-    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, { choiceTag: "continued" });
     try {
-      const error = await updateRegistrationWithFallback(reg.id, user.id, [
-        patch,
-        { reschedule_choice: "continued" },
-        { rejection_reason: fallbackReason },
-      ]);
+      const fresh = await fetchFreshRegistration(reg.id);
+      if (!fresh) throw new Error("This registration no longer exists. Please refresh the page.");
+      if (hasDecided(fresh)) {
+        applyServerRow(fresh);
+        notify("You have already responded to this schedule change.", "info");
+        return;
+      }
 
-      if (error && !isMissingColumnError(error)) throw error;
-      persistRegOverride(reg.id, patch);
-      setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
+      // Only updates the row while no decision is stored, so two clicks / tabs cannot both win.
+      const { data: updatedRows, error } = await supabase
+        .from("event_registrations")
+        .update({ reschedule_choice: "continued", reschedule_responded_at: new Date().toISOString() })
+        .eq("id", reg.id)
+        .eq("user_id", user.id)
+        .is("reschedule_choice", null)
+        .select();
+      if (error) throw error;
+      if (!updatedRows || updatedRows.length === 0) {
+        applyServerRow(await fetchFreshRegistration(reg.id));
+        notify("You have already responded to this schedule change.", "info");
+        return;
+      }
+
+      applyServerRow(updatedRows[0]);
       notify("Confirmed! You remain on the official attendee list for the new schedule.", "info");
       await fetchData(true);
     } catch (err) {
       console.error("Continue rescheduled event error:", err);
-      notify("Error saving your choice: " + (err.message || "Unknown error"));
+      notify("Error saving your choice: " + bookingErrorMessage(err, "Unknown error"));
     } finally {
       setBusyScheduleChoiceId(null);
     }
   };
 
   const handleRequestRefund = async (reg) => {
+    if (busyScheduleChoiceId) return;
     const event = eventsMap[reg.event_id] || {};
     if (!event.is_paid) return;
+    const eventCancelled = norm(event.status) === "cancelled";
+
+    // On a cancelled event only an existing refund blocks a new request; on a rescheduled one any decision does.
+    const isBlocked = (r) => (eventCancelled ? resolveRefundState(r) !== "none" : hasDecided(r));
+    if (isBlocked(reg)) {
+      notify("You have already responded to this event change.", "info");
+      return;
+    }
+    // Cancelled events can always be refunded; otherwise refunds close 48 hours before the start.
+    if (!eventCancelled && isWithinChangeDeadline(event, new Date())) {
+      notify(REFUND_CLOSED_MESSAGE, "info");
+      return;
+    }
 
     const actionMeta = parseEventActionMeta(event);
     const serialId = resolveRegistrationSerial(reg);
@@ -848,36 +907,47 @@ export default function TouristDashboardPage() {
 
     const ok = await askConfirm({
       title: "Request a refund for this event?",
-      message: `Your refund request will be flagged for "${event.event_name || "this event"}". Please contact ${contactText} and provide your Serial ID${serialId ? ` (${serialId})` : ""} so the organizer can verify and process your refund.`,
+      message: `Your refund request will be flagged for "${event.event_name || "this event"}". Please contact ${contactText} and provide your Serial ID${serialId ? ` (${serialId})` : ""} so the organizer can verify and process your refund. This choice is final.`,
       confirmLabel: "Submit refund request",
       tone: "danger",
     });
     if (!ok) return;
 
     setBusyScheduleChoiceId(reg.id);
-    const nowIso = new Date().toISOString();
-    const patch = {
-      refund_status: "Requested",
-      refund_requested_at: nowIso,
-      reschedule_choice: "refund_requested",
-    };
-    const fallbackReason = buildFallbackSyncReason(reg.rejection_reason, {
-      refundTag: "requested",
-      choiceTag: "refund_requested",
-    });
-
     try {
-      const error = await updateRegistrationWithFallback(reg.id, user.id, [
-        patch,
-        { refund_status: "Requested", reschedule_choice: "refund_requested" },
-        { refund_status: "Requested" },
-        { rejection_reason: fallbackReason },
-      ]);
+      const fresh = await fetchFreshRegistration(reg.id);
+      if (!fresh) throw new Error("This registration no longer exists. Please refresh the page.");
+      if (isBlocked(fresh)) {
+        applyServerRow(fresh);
+        notify("You have already responded to this event change.", "info");
+        return;
+      }
+      if (!eventCancelled && isWithinChangeDeadline(event, new Date())) {
+        notify(REFUND_CLOSED_MESSAGE, "info");
+        return;
+      }
 
-      if (error && !isMissingColumnError(error)) throw error;
+      // Only updates while no refund (and, for a reschedule, no decision) is stored - no double requests.
+      let query = supabase
+        .from("event_registrations")
+        .update({
+          refund_status: "Requested",
+          refund_requested_at: new Date().toISOString(),
+          reschedule_choice: "refund_requested",
+        })
+        .eq("id", reg.id)
+        .eq("user_id", user.id)
+        .or("refund_status.is.null,refund_status.eq.");
+      if (!eventCancelled) query = query.is("reschedule_choice", null);
+      const { data: updatedRows, error } = await query.select();
+      if (error) throw error;
+      if (!updatedRows || updatedRows.length === 0) {
+        applyServerRow(await fetchFreshRegistration(reg.id));
+        notify("You have already responded to this event change.", "info");
+        return;
+      }
 
-      persistRegOverride(reg.id, patch);
-      setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
+      applyServerRow(updatedRows[0]);
       notify(
         `Refund request recorded. Contact ${contactText} with Serial ID ${serialId || "on your ticket"} to complete your refund.`,
         "info"
@@ -885,7 +955,7 @@ export default function TouristDashboardPage() {
       await fetchData(true);
     } catch (err) {
       console.error("Request refund error:", err);
-      notify("Error requesting refund: " + (err.message || "Unknown error"));
+      notify("Error requesting refund: " + bookingErrorMessage(err, "Unknown error"));
     } finally {
       setBusyScheduleChoiceId(null);
     }
@@ -937,78 +1007,51 @@ export default function TouristDashboardPage() {
     }
   };
 
+  // Tourists record their own attendance. It can be marked once and is not undone.
   const handleTouristCheckIn = async (reg) => {
+    if (busyCheckInId) return;
     const event = eventsMap[reg.event_id] || {};
+    if (resolveAttendanceState(reg) === "confirmed") {
+      notify("You are already marked present for this event.", "info");
+      return;
+    }
     const serialId = resolveRegistrationSerial(reg);
     const ok = await askConfirm({
       title: "Mark yourself present at this event?",
-      message: `Confirm your attendance check-in for "${event.event_name || "this event"}"${serialId ? ` with Serial ID ${serialId}` : ""}? The event organizer will see your check-in and confirm your presence.`,
+      message: `Confirm that you are attending "${event.event_name || "this event"}"${serialId ? ` with Serial ID ${serialId}` : ""}. Your attendance is recorded right away and cannot be changed afterwards.`,
       confirmLabel: "Yes, I am present",
     });
     if (!ok) return;
 
     setBusyCheckInId(reg.id);
-    const patch = {
-      attendance_status: "Marked",
-      checked_in_at: new Date().toISOString(),
-    };
     try {
-      const { error } = await supabase
+      const { data: updatedRows, error } = await supabase
         .from("event_registrations")
-        .update(patch)
+        .update({ attendance_status: "Present", checked_in_at: new Date().toISOString() })
         .eq("id", reg.id)
-        .eq("user_id", user.id);
+        .eq("user_id", user.id)
+        .is("attendance_status", null)
+        .select();
 
       if (error) {
         if (isMissingColumnError(error)) {
-          persistRegOverride(reg.id, patch);
-          setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
-          notify("Attendance check-in recorded. Present your Serial ID to the organizer for verification.");
-          return;
+          console.error("Attendance columns are missing - run the booking integrity migration.", error);
+          throw new Error("Attendance cannot be saved right now. Please contact the event organizer.");
         }
         throw error;
       }
+      if (!updatedRows || updatedRows.length === 0) {
+        applyServerRow(await fetchFreshRegistration(reg.id));
+        notify("Your attendance was already recorded for this event.", "info");
+        return;
+      }
 
-      persistRegOverride(reg.id, patch);
-      setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
-      notify("Attendance check-in sent! The organizer can now confirm your presence.");
+      applyServerRow(updatedRows[0]);
+      notify("You are marked present. Show your Serial ID at the venue if asked.", "info");
       await fetchData(true);
     } catch (err) {
       console.error("Tourist check-in error:", err);
-      notify("Error recording attendance check-in: " + (err.message || "Unknown error"));
-    } finally {
-      setBusyCheckInId(null);
-    }
-  };
-
-  const handleUndoTouristCheckIn = async (reg) => {
-    const ok = await askConfirm({
-      title: "Cancel attendance check-in?",
-      message: "Remove your pending attendance check-in for this ongoing event?",
-      confirmLabel: "Remove check-in",
-      tone: "danger",
-    });
-    if (!ok) return;
-
-    setBusyCheckInId(reg.id);
-    const patch = {
-      attendance_status: null,
-      checked_in_at: null,
-    };
-    try {
-      const { error } = await supabase
-        .from("event_registrations")
-        .update(patch)
-        .eq("id", reg.id)
-        .eq("user_id", user.id);
-
-      if (error && !isMissingColumnError(error)) throw error;
-      persistRegOverride(reg.id, patch);
-      setRegistrations((prev) => prev.map((r) => (r.id === reg.id ? { ...r, ...patch } : r)));
-      await fetchData(true);
-    } catch (err) {
-      console.error("Undo check-in error:", err);
-      notify("Error updating attendance check-in: " + (err.message || "Unknown error"));
+      notify("Error recording attendance: " + bookingErrorMessage(err, "Unknown error"));
     } finally {
       setBusyCheckInId(null);
     }
@@ -1248,7 +1291,11 @@ export default function TouristDashboardPage() {
                   const evStatusNorm = norm(event.status);
                   const isCancelled = evStatusNorm === "cancelled";
                   const isRescheduled = evStatusNorm === "rescheduled";
-                  const phase = getPhase(event.status);
+                  // A rescheduled event keeps the "Rescheduled" status, so follow its new date and time here
+                  // to know when it is happening (for Mark as Present) or finished.
+                  const rescheduledClock = isRescheduled ? getLiveStatus({ ...event, status: "Approved" }, now) : null;
+                  const phase =
+                    rescheduledClock === "Ongoing" || rescheduledClock === "Completed" ? rescheduledClock : getPhase(event.status);
                   const isOngoing = phase === "Ongoing";
                   const serialId = resolveRegistrationSerial(reg);
                   const refundState = resolveRefundState(reg);
@@ -1264,6 +1311,18 @@ export default function TouristDashboardPage() {
                   const members = teamMembersOf(reg);
                   const isChoiceBusy = busyScheduleChoiceId === reg.id;
                   const cleanRejectionNote = cleanRegRejectionReason(reg.rejection_reason);
+                  // Schedule-change decision: shown once, until the tourist continues or asks for a refund.
+                  const isPaidConfirmed = Boolean(event.is_paid) && st === "confirmed";
+                  const refundWindowClosed = isWithinChangeDeadline(event, now);
+                  const awaitingDecision =
+                    isRescheduled && phase !== "Completed" && st !== "rejected" && refundState === "none" && !rescheduleChoice;
+                  const canRequestRefundNow = awaitingDecision && isPaidConfirmed && !refundWindowClosed;
+                  // Attendance: only the tourist marks it, and only for a confirmed booking they are keeping.
+                  const attendanceEligible =
+                    !isCancelled && st === "confirmed" && refundState === "none" && (!isRescheduled || rescheduleChoice === "continued");
+                  const canMarkPresent = attendanceEligible && isOngoing && attendance === "unmarked";
+                  const showCancelRegistration =
+                    refundState === "none" && attendance === "unmarked" && (!isRescheduled || st === "rejected");
 
                   return (
                     <div
@@ -1343,14 +1402,9 @@ export default function TouristDashboardPage() {
                               Continuing with New Schedule
                             </span>
                           )}
-                          {st === "confirmed" && attendance === "confirmed" && (
+                          {attendanceEligible && attendance === "confirmed" && (
                             <span className="px-2.5 py-1 text-[10px] font-black rounded-full uppercase bg-emerald-700 text-white dark:bg-emerald-800">
-                              Attendance Confirmed
-                            </span>
-                          )}
-                          {st === "confirmed" && attendance === "marked" && (
-                            <span className="px-2.5 py-1 text-[10px] font-black rounded-full uppercase bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800">
-                              Checked In (Awaiting Confirmation)
+                              Marked Present
                             </span>
                           )}
                         </div>
@@ -1431,7 +1485,7 @@ export default function TouristDashboardPage() {
                           <div className="bg-amber-50/90 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl p-4 text-xs text-amber-950 dark:text-amber-200 space-y-2.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <p className="text-[11px] font-black uppercase tracking-wider text-amber-900 dark:text-amber-300">
-                                Event Rescheduled — Action Required
+                                {awaitingDecision ? "Event Rescheduled — Action Required" : "Event Rescheduled"}
                               </p>
                               {rescheduleChoice === "continued" && refundState === "none" && (
                                 <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[10px] font-black uppercase">
@@ -1462,27 +1516,33 @@ export default function TouristDashboardPage() {
                                 <p className="font-bold text-slate-900 dark:text-slate-100">{actionMeta.organizer_contact_info}</p>
                               </div>
                             )}
-                            {refundState === "none" && rescheduleChoice !== "continued" && (
-                              <div className="flex flex-wrap items-center gap-2 pt-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handleContinueRescheduledEvent(reg)}
-                                  disabled={isChoiceBusy}
-                                  className="px-4 py-2 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 rounded-xl font-bold text-[11px] uppercase shadow-sm transition-all"
-                                >
-                                  {isChoiceBusy ? "Saving..." : "Continue with New Schedule"}
-                                </button>
-                                {Boolean(event.is_paid) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRequestRefund(reg)}
-                                    disabled={isChoiceBusy}
-                                    className="px-4 py-2 bg-rose-50/90 hover:bg-rose-100 disabled:opacity-60 text-rose-700 border border-rose-200/80 dark:bg-rose-950/50 dark:hover:bg-rose-950/80 dark:text-rose-300 dark:border-rose-800/70 rounded-xl font-bold text-[11px] uppercase transition-all"
-                                  >
-                                    Request Refund
-                                  </button>
+                            {/* The decision buttons live only in the action column, so they never appear twice. */}
+                            {awaitingDecision && (
+                              <p className="font-semibold leading-relaxed">
+                                Please choose one option on the right: <strong>Continue with the Event</strong>
+                                {isPaidConfirmed ? (
+                                  canRequestRefundNow ? (
+                                    <> or <strong>Request Refund</strong></>
+                                  ) : null
+                                ) : (
+                                  <> or <strong>Cancel Registration</strong></>
                                 )}
-                              </div>
+                                . Your choice is final and cannot be changed afterwards.
+                              </p>
+                            )}
+                            {awaitingDecision && isPaidConfirmed && refundWindowClosed && (
+                              <p className="font-semibold leading-relaxed text-rose-700 dark:text-rose-300">{REFUND_CLOSED_MESSAGE}</p>
+                            )}
+                            {rescheduleChoice === "continued" && refundState === "none" && (
+                              <p className="font-semibold leading-relaxed">
+                                You chose to continue with the new schedule.
+                                {attendanceEligible && !isOngoing && phase !== "Completed"
+                                  ? " A Mark as Present button will appear here while the event is happening."
+                                  : ""}
+                              </p>
+                            )}
+                            {refundState !== "none" && (
+                              <p className="font-semibold leading-relaxed">You chose to request a refund instead of attending the new schedule.</p>
                             )}
                           </div>
                         )}
@@ -1532,29 +1592,21 @@ export default function TouristDashboardPage() {
                           {event.is_paid && <p><strong>Fee:</strong> {peso(event.fee_amount)}{regTypeOf(event) === "group" ? " per team" : ""}</p>}
                         </div>
 
-                        {!isCancelled && st === "confirmed" && isOngoing && (
+                        {attendanceEligible && isOngoing && (
                           <div
                             className={`rounded-xl border p-3 text-xs space-y-1 ${
                               attendance === "confirmed"
                                 ? "bg-emerald-50/80 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-800/70 dark:text-emerald-200"
-                                : attendance === "marked"
-                                ? "bg-amber-50/80 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800/70 dark:text-amber-200"
                                 : "bg-stone-100 border-stone-200 text-slate-800 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200"
                             }`}
                           >
                             <p className="text-[10px] font-black uppercase tracking-wider">
-                              {attendance === "confirmed"
-                                ? "Official Attendance Confirmed"
-                                : attendance === "marked"
-                                ? "Attendance Check-In Sent"
-                                : "Event Is Happening Now — Attendance Check-In Open"}
+                              {attendance === "confirmed" ? "You Are Marked Present" : "Event Is Happening Now — Mark Your Attendance"}
                             </p>
                             <p className="font-medium">
                               {attendance === "confirmed"
-                                ? "The organizer has verified your Serial ID and confirmed you as present."
-                                : attendance === "marked"
-                                ? "You marked yourself present. The organizer can now see your check-in and confirm your attendance."
-                                : "Tap \"Check In / Mark Present\" on the right to notify the organizer that you are at the venue."}
+                                ? "Your attendance has been recorded. Show your Serial ID at the venue if asked."
+                                : "Tap \"Mark as Present\" on the right once you are at the venue. Only you can record your attendance."}
                             </p>
                           </div>
                         )}
@@ -1695,7 +1747,7 @@ export default function TouristDashboardPage() {
                                 Refund Requested
                               </span>
                             )}
-                            {isRescheduled && refundState === "none" && rescheduleChoice !== "continued" && (
+                            {awaitingDecision && (
                               <>
                                 <button
                                   type="button"
@@ -1703,49 +1755,49 @@ export default function TouristDashboardPage() {
                                   disabled={isChoiceBusy}
                                   className="w-full py-2.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
                                 >
-                                  {isChoiceBusy ? "Saving..." : "Continue Schedule"}
+                                  {isChoiceBusy ? "Saving..." : "Continue with the Event"}
                                 </button>
-                                {Boolean(event.is_paid) && (
+                                {isPaidConfirmed ? (
+                                  canRequestRefundNow ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRequestRefund(reg)}
+                                      disabled={isChoiceBusy}
+                                      className="w-full py-2.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
+                                    >
+                                      Request Refund
+                                    </button>
+                                  ) : (
+                                    <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 leading-snug text-center">
+                                      Refund requests closed 48 hours before the event.
+                                    </p>
+                                  )
+                                ) : (
                                   <button
                                     type="button"
-                                    onClick={() => handleRequestRefund(reg)}
+                                    onClick={() => handleCancelRegistration(reg.id)}
                                     disabled={isChoiceBusy}
-                                    className="w-full py-2.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
+                                    className="w-full py-2.5 bg-rose-50/80 hover:bg-rose-100 disabled:opacity-60 text-rose-700 border border-rose-200/80 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 dark:text-rose-300 dark:border-rose-900/60 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
                                   >
-                                    Request Refund
+                                    Cancel Registration
                                   </button>
                                 )}
                               </>
                             )}
-                            {Boolean(event.is_paid) && isRescheduled && refundState === "none" && rescheduleChoice === "continued" && (
-                              <button
-                                type="button"
-                                onClick={() => handleRequestRefund(reg)}
-                                disabled={isChoiceBusy}
-                                className="w-full py-2.5 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 text-amber-900 border border-amber-200 dark:bg-amber-950/50 dark:hover:bg-amber-950/80 dark:text-amber-200 dark:border-amber-800/70 text-xs font-bold rounded-xl uppercase transition-all text-center"
-                              >
-                                Request Refund Instead
-                              </button>
-                            )}
-                            {st === "confirmed" && isOngoing && attendance === "unmarked" && (
+                            {canMarkPresent && (
                               <button
                                 type="button"
                                 onClick={() => handleTouristCheckIn(reg)}
                                 disabled={busyCheckInId === reg.id}
                                 className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-600 dark:bg-emerald-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
                               >
-                                {busyCheckInId === reg.id ? "Checking In..." : "Check In / Mark Present"}
+                                {busyCheckInId === reg.id ? "Saving..." : "Mark as Present"}
                               </button>
                             )}
-                            {st === "confirmed" && isOngoing && attendance === "marked" && (
-                              <button
-                                type="button"
-                                onClick={() => handleUndoTouristCheckIn(reg)}
-                                disabled={busyCheckInId === reg.id}
-                                className="w-full py-2.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 text-amber-900 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 dark:text-amber-200 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
-                              >
-                                Undo Check-In
-                              </button>
+                            {attendanceEligible && attendance === "confirmed" && (
+                              <span className="w-full py-2.5 px-3 bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 text-[11px] font-black rounded-xl uppercase text-center">
+                                Marked Present ✓
+                              </span>
                             )}
                             {st === "rejected" && (
                               <button
@@ -1755,7 +1807,7 @@ export default function TouristDashboardPage() {
                                 Resubmit Registration
                               </button>
                             )}
-                            {refundState === "none" && (
+                            {showCancelRegistration && (
                               <button
                                 onClick={() => handleCancelRegistration(reg.id)}
                                 className="w-full py-2.5 bg-rose-50/80 hover:bg-rose-100 text-rose-700 border border-rose-200/80 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 dark:text-rose-300 dark:border-rose-900/60 text-xs font-bold rounded-xl uppercase transition-all shadow-sm text-center"
@@ -2048,8 +2100,8 @@ export default function TouristDashboardPage() {
                               ? "registration was rejected. Please resubmit it from My Events."
                               : phase === "Ongoing"
                               ? attendance === "confirmed"
-                                ? "is happening now and your attendance has been confirmed!"
-                                : "is happening now. Go to My Events to check in and show your Serial ID."
+                                ? "is happening now and you are marked present."
+                                : "is happening now. Go to My Events to mark yourself present."
                               : phase === "Completed"
                               ? "has been completed. Thank you for taking part."
                               : "registration is confirmed. You are on the official attendee list."}
@@ -2248,13 +2300,13 @@ export default function TouristDashboardPage() {
                       </label>
                       <input
                         type="tel"
-                        pattern="^(09|\+639)\d{9}$"
+                        inputMode="tel"
                         maxLength={13}
-                        title="Enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)"
+                        title={`Enter a valid Philippine mobile number (${PHONE_HINT})`}
                         placeholder="09XXXXXXXXX"
                         value={editProfileForm.contact_number}
                         onChange={(e) =>
-                          setEditProfileForm({ ...editProfileForm, contact_number: normalizePhoneInput(e.target.value) })
+                          setEditProfileForm({ ...editProfileForm, contact_number: cleanPhoneTyping(e.target.value) })
                         }
                         className="w-full p-3 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
                       />

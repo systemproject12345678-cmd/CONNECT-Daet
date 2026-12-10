@@ -12,6 +12,14 @@ import { ImageCarousel } from "@/components/ui/ImageCarousel";
 import { uploadAttachments, validateFiles, peso, regState, getImageList } from "@/lib/eventHelpers";
 import { withLiveStatus, useNow, formatTimeRange, regTypeOf, REG_TYPE_LABEL, teamMembersOf } from "@/lib/eventSchedule";
 import TimePicker from "@/components/ui/TimePicker";
+import {
+  isScheduleInPast,
+  isWithinChangeDeadline,
+  todayKey,
+  PAST_SCHEDULE_MESSAGE,
+  RESCHEDULE_CLOSED_MESSAGE,
+  bookingErrorMessage,
+} from "@/lib/bookingRules";
 import EventCalendar from "@/components/ui/EventCalendar";
 import AccountSecurityCard from "@/components/ui/AccountSecurityCard";
 
@@ -243,25 +251,19 @@ const resolveRegistrationSerial = (r) => {
   return "";
 };
 
+// Attendance is recorded only by the tourist (Mark as Present on their dashboard). Organizers see it read-only.
+// Older rows may carry "Marked" / "Confirmed" from the previous two-step flow; both count as present.
 const resolveAttendanceState = (r) => {
   if (!r) return "unmarked";
   const raw = norm(r.attendance_status);
   if (
-    raw === "confirmed" ||
-    raw === "present" ||
+    ["present", "confirmed", "marked", "checked_in", "pending_confirmation"].includes(raw) ||
     r.attendance_confirmed === true ||
-    r.organizer_confirmed_attendance === true
-  ) {
-    return "confirmed";
-  }
-  if (
-    raw === "marked" ||
-    raw === "checked_in" ||
-    raw === "pending_confirmation" ||
+    r.organizer_confirmed_attendance === true ||
     r.tourist_checked_in === true ||
     Boolean(r.checked_in_at)
   ) {
-    return "marked";
+    return "confirmed";
   }
   return "unmarked";
 };
@@ -269,14 +271,8 @@ const resolveAttendanceState = (r) => {
 const attendanceBadgeMeta = (attendance) => {
   if (attendance === "confirmed") {
     return {
-      label: "Present (Confirmed)",
+      label: "Present (Self Check-In)",
       cls: "bg-emerald-50 text-emerald-800 border border-emerald-200/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70",
-    };
-  }
-  if (attendance === "marked") {
-    return {
-      label: "Tourist Checked In",
-      cls: "bg-amber-50 text-amber-800 border border-amber-300/80 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800/70",
     };
   }
   return {
@@ -521,7 +517,10 @@ export default function OrganizerDashboardPage() {
     () =>
       rawAttendees.map((a) => {
         const ov = regOverrides[String(a.id)];
-        return ov ? { ...a, ...ov } : a;
+        if (!ov) return a;
+        // Attendance and the tourist's schedule decision always come from the database, never a browser cache.
+        const { attendance_status, attendance_confirmed_at, checked_in_at, reschedule_choice, reschedule_responded_at, ...rest } = ov;
+        return { ...a, ...rest };
       }),
     [rawAttendees, regOverrides]
   );
@@ -963,6 +962,13 @@ export default function OrganizerDashboardPage() {
 
   const handleSaveEventEdit = async (e) => {
     e.preventDefault();
+    if (!editingEvent.event_date) return notify("Please choose the proposed date of the event.", "info");
+    if (isScheduleInPast(editingEvent.event_date, editingEvent.event_time || "00:00")) {
+      return notify("Backdated events are not allowed. " + PAST_SCHEDULE_MESSAGE, "info");
+    }
+    if (editingEvent.event_end_date && editingEvent.event_end_date < editingEvent.event_date) {
+      return notify("The end date cannot be earlier than the proposed date.", "info");
+    }
     const editMatches = findDuplicateEvents(editingEvent, allEvents);
     if (editMatches.length > 0) {
       const sample = editMatches[0];
@@ -1011,7 +1017,7 @@ export default function OrganizerDashboardPage() {
       notify("Event proposal updated and resubmitted for review.", "info");
       await fetchData();
     } catch (err) {
-      notify("Error updating event: " + err.message);
+      notify("Error updating event: " + bookingErrorMessage(err));
     } finally {
       setEditSaving(false);
     }
@@ -1085,6 +1091,10 @@ export default function OrganizerDashboardPage() {
   };
 
   const openRescheduleModal = (event) => {
+    if (isWithinChangeDeadline(event)) {
+      notify(RESCHEDULE_CLOSED_MESSAGE, "info");
+      return;
+    }
     const existingMeta = parseEventActionMeta(event);
     setReschedulingEvent(event);
     setRescheduleDate(event.event_date || event.date || "");
@@ -1097,11 +1107,15 @@ export default function OrganizerDashboardPage() {
 
   const handleRequestReschedule = async (e) => {
     e.preventDefault();
+    if (isWithinChangeDeadline(reschedulingEvent)) return notify(RESCHEDULE_CLOSED_MESSAGE, "info");
     if (!rescheduleDate) return notify("Please select the proposed new start date.", "info");
     if (rescheduleEndDate && rescheduleEndDate < rescheduleDate) {
       return notify("The proposed end date cannot be earlier than the start date.", "info");
     }
     if (!rescheduleTime) return notify("Please select the proposed new start time.", "info");
+    if (isScheduleInPast(rescheduleDate, rescheduleTime)) {
+      return notify("The proposed new schedule is in the past. " + PAST_SCHEDULE_MESSAGE, "info");
+    }
     if (rescheduleEndTime && rescheduleEndTime <= rescheduleTime) {
       return notify("The proposed end time must be later than the start time.", "info");
     }
@@ -1167,7 +1181,7 @@ export default function OrganizerDashboardPage() {
       notify("Rescheduling request submitted and awaiting admin approval.", "info");
       await fetchData();
     } catch (err) {
-      notify("Error submitting rescheduling request: " + err.message);
+      notify("Error submitting rescheduling request: " + bookingErrorMessage(err));
     } finally {
       setSubmittingAction(false);
     }
@@ -1377,43 +1391,10 @@ export default function OrganizerDashboardPage() {
       {
         ...corePatch,
         serial_id: null,
-        attendance_status: null,
-        attendance_confirmed_at: null,
       },
       corePatch
     );
     if (done) notify("Registration moved back to pending.", "info");
-  };
-
-  const confirmAttendeePresence = async (reg) => {
-    const serial = resolveRegistrationSerial(reg);
-    const ok = await askConfirm({
-      title: "Confirm attendee presence?",
-      message: `Mark ${reg.first_name} ${reg.last_name}${serial ? ` (${serial})` : ""} as officially present at this event?`,
-      confirmLabel: "Confirm present",
-    });
-    if (!ok) return;
-    const done = await updateRegistration(reg, {
-      attendance_status: "Confirmed",
-      attendance_confirmed_at: new Date().toISOString(),
-    });
-    if (done) notify("Attendee presence confirmed.", "info");
-  };
-
-  const revertAttendeePresence = async (reg) => {
-    const ok = await askConfirm({
-      title: "Reset attendance confirmation?",
-      message: `Revert ${reg.first_name} ${reg.last_name}'s confirmed attendance status?`,
-      confirmLabel: "Revert status",
-      tone: "danger",
-    });
-    if (!ok) return;
-    const nextStatus = reg.checked_in_at || reg.tourist_checked_in ? "Marked" : null;
-    const done = await updateRegistration(reg, {
-      attendance_status: nextStatus,
-      attendance_confirmed_at: null,
-    });
-    if (done) notify("Attendance confirmation reverted.", "info");
   };
 
   const confirmRefundForAttendee = async (reg) => {
@@ -1600,7 +1581,6 @@ export default function OrganizerDashboardPage() {
       !isCancelledReg(a) &&
       resolveRefundState(a) !== "refunded"
   ).length;
-  const pendingAttendanceCount = approvedAttendees.filter((a) => resolveAttendanceState(a) === "marked").length;
   const pendingRefundRequestsCount = attendees.filter(
     (a) => managedEventIds.includes(String(a.event_id)) && resolveRefundState(a) === "requested"
   ).length;
@@ -1633,7 +1613,7 @@ export default function OrganizerDashboardPage() {
             key: "attendees",
             label: "Attendees and payments",
             icon: "users",
-            badge: pendingPaymentCount + pendingAttendanceCount + pendingRefundRequestsCount,
+            badge: pendingPaymentCount + pendingRefundRequestsCount,
             tone: "amber",
           },
           { key: "notifications", label: "Notifications", icon: "bell", badge: activeNotifsCount > 0 ? activeNotifsCount : undefined, tone: "blue" },
@@ -1994,13 +1974,26 @@ export default function OrganizerDashboardPage() {
 
                         {isApproved && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => openRescheduleModal(event)}
-                              className="w-full text-center px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 border border-stone-200/90 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl uppercase transition-all"
-                            >
-                              Request Event Rescheduling
-                            </button>
+                            {isWithinChangeDeadline(event, now) ? (
+                              <div className="w-full space-y-1">
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="w-full text-center px-3.5 py-2.5 bg-stone-100 border border-stone-200/90 text-slate-400 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-500 text-xs font-bold rounded-xl uppercase cursor-not-allowed"
+                                >
+                                  Rescheduling Closed
+                                </button>
+                                <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 leading-snug">{RESCHEDULE_CLOSED_MESSAGE}</p>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openRescheduleModal(event)}
+                                className="w-full text-center px-3.5 py-2.5 bg-stone-100 hover:bg-stone-200 border border-stone-200/90 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl uppercase transition-all"
+                              >
+                                Request Event Rescheduling
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => openCancelModal(event)}
@@ -2074,7 +2067,7 @@ export default function OrganizerDashboardPage() {
                   Event Attendees, Attendance & Refunds
                 </h1>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-semibold mt-0.5">
-                  Confirm participant payments to assign official Serial IDs, monitor attendance, and verify Serial IDs to process refunds for rescheduled or cancelled events.
+                  Confirm participant payments to assign official Serial IDs, monitor tourist self check-ins, and verify Serial IDs to process refunds for rescheduled or cancelled events.
                 </p>
               </div>
               <button
@@ -2262,7 +2255,6 @@ export default function OrganizerDashboardPage() {
                   const pendingTotal = pendingCash.length + pendingOnline.length + resubmittedRegs.length;
                   const refundReqCount = requestedRefunds.length;
                   const presentCount = official.filter((a) => resolveAttendanceState(a) === "confirmed").length;
-                  const checkedInAwaitingCount = official.filter((a) => resolveAttendanceState(a) === "marked").length;
                   const showPaymentTabs = !!event.is_paid || pendingTotal + rejected.length > 0;
                   const statusLower = (event.status || "").toLowerCase();
                   const isOngoingEvent = statusLower === "ongoing";
@@ -2384,11 +2376,6 @@ export default function OrganizerDashboardPage() {
                             {refunded.length > 0 && (
                               <span className="px-2.5 py-0.5 text-[10px] font-black rounded-full uppercase bg-stone-200 text-slate-800 dark:bg-slate-800 dark:text-slate-300">
                                 {refunded.length} refunded
-                              </span>
-                            )}
-                            {checkedInAwaitingCount > 0 && (
-                              <span className="px-2.5 py-0.5 text-[10px] font-black rounded-full uppercase bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800">
-                                {checkedInAwaitingCount} checked in
                               </span>
                             )}
                           </div>
@@ -2517,8 +2504,7 @@ export default function OrganizerDashboardPage() {
                                   className={`ml-1 ${
                                     key === "resubmitted" && Number(count) > 0
                                       ? "text-violet-700 dark:text-violet-400 font-black"
-                                      : ((key.startsWith("pending") || key === "requested-refunds") && Number(count) > 0) ||
-                                        (key === "attendance" && checkedInAwaitingCount > 0)
+                                      : (key.startsWith("pending") || key === "requested-refunds") && Number(count) > 0
                                       ? "text-amber-600 dark:text-amber-400 font-black"
                                       : "text-slate-400 dark:text-slate-500 font-semibold"
                                   }`}
@@ -2536,18 +2522,15 @@ export default function OrganizerDashboardPage() {
                                   Official Event Attendance Monitor
                                 </p>
                                 <p className="text-emerald-900 dark:text-emerald-300 font-medium">
-                                  Verify Serial IDs and confirm attendance for tourists who marked themselves present on their dashboard.
+                                  Attendance is recorded by tourists themselves using Mark as Present on their dashboard. This list is read-only for organizers.
                                 </p>
                               </div>
                               <div className="flex flex-wrap gap-2 text-[11px] font-black">
                                 <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
                                   Present: {presentCount}
                                 </span>
-                                <span className="px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-300">
-                                  Awaiting Confirm: {checkedInAwaitingCount}
-                                </span>
                                 <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
-                                  Not Checked In: {Math.max(0, official.length - presentCount - checkedInAwaitingCount)}
+                                  Not Checked In: {Math.max(0, official.length - presentCount)}
                                 </span>
                               </div>
                             </div>
@@ -2631,8 +2614,7 @@ export default function OrganizerDashboardPage() {
                                   className="px-3 py-2 border border-stone-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900 font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
                                 >
                                   <option value="All">All Attendance</option>
-                                  <option value="marked">Tourist Checked In</option>
-                                  <option value="confirmed">Present (Confirmed)</option>
+                                  <option value="confirmed">Present (Self Check-In)</option>
                                   <option value="unmarked">Not Checked In</option>
                                 </select>
                               )}
@@ -2838,27 +2820,6 @@ export default function OrganizerDashboardPage() {
                                                       className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-50 dark:bg-slate-200 dark:hover:bg-white dark:text-slate-900 disabled:opacity-60 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all"
                                                     >
                                                       Confirm Refund
-                                                    </button>
-                                                  )}
-                                                  {attendance !== "confirmed" ? (
-                                                    <button
-                                                      onClick={() => confirmAttendeePresence(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className={`px-3 py-1.5 disabled:opacity-60 rounded-lg font-bold text-[10px] uppercase shadow-xs transition-all ${
-                                                        attendance === "marked"
-                                                          ? "bg-emerald-700 hover:bg-emerald-600 text-white dark:bg-emerald-800 dark:hover:bg-emerald-700"
-                                                          : "bg-stone-700 hover:bg-stone-600 text-stone-50 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-100"
-                                                      }`}
-                                                    >
-                                                      {attendance === "marked" ? "Confirm Check-In" : "Mark Present"}
-                                                    </button>
-                                                  ) : (
-                                                    <button
-                                                      onClick={() => revertAttendeePresence(a)}
-                                                      disabled={busyRegId === a.id}
-                                                      className="px-2.5 py-1.5 bg-stone-100 hover:bg-stone-200 border border-stone-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-200 rounded-lg font-bold text-[10px] uppercase transition-all"
-                                                    >
-                                                      Undo Present
                                                     </button>
                                                   )}
                                                   {showPaymentTabs && (
@@ -3669,6 +3630,7 @@ export default function OrganizerDashboardPage() {
                       <input
                         type="date"
                         required
+                        min={todayKey()}
                         value={editingEvent.event_date || ""}
                         onChange={(e) => setEditingEvent({ ...editingEvent, event_date: e.target.value })}
                         className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
@@ -3678,6 +3640,7 @@ export default function OrganizerDashboardPage() {
                       <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">End Date (optional)</label>
                       <input
                         type="date"
+                        min={editingEvent.event_date || todayKey()}
                         value={editingEvent.event_end_date || ""}
                         onChange={(e) => setEditingEvent({ ...editingEvent, event_end_date: e.target.value })}
                         className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
@@ -3817,6 +3780,7 @@ export default function OrganizerDashboardPage() {
                   <input
                     type="date"
                     required
+                    min={todayKey()}
                     value={rescheduleDate}
                     onChange={(e) => setRescheduleDate(e.target.value)}
                     className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"
@@ -3826,6 +3790,7 @@ export default function OrganizerDashboardPage() {
                   <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">New End Date (optional)</label>
                   <input
                     type="date"
+                    min={rescheduleDate || todayKey()}
                     value={rescheduleEndDate}
                     onChange={(e) => setRescheduleEndDate(e.target.value)}
                     className="w-full p-3.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-stone-400/30 transition-all"

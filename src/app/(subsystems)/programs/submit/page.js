@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
@@ -10,6 +10,7 @@ import { useFeedback } from "@/components/ui/Feedback";
 import { FilePicker } from "@/components/ui/Attachments";
 import { uploadAttachments, validateFiles } from "@/lib/eventHelpers";
 import TimePicker from "@/components/ui/TimePicker";
+import { isScheduleInPast, todayKey, PAST_SCHEDULE_MESSAGE } from "@/lib/bookingRules";
 
 const PROPOSAL_SERIAL_STORAGE_KEY = "daet_proposal_serials_v1";
 
@@ -116,6 +117,10 @@ export default function SubmitProposalPage() {
   const [bankAccountName, setBankAccountName] = useState("");
   const [bankAccountNumber, setBankAccountNumber] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  // Set after mount so the server-rendered HTML and the browser agree (time zones differ).
+  const [minDate, setMinDate] = useState("");
+  useEffect(() => setMinDate(todayKey()), []);
 
   const [sessionUser, setSessionUser] = useState(null);
   const [orgProfile, setOrgProfile] = useState(null);
@@ -188,6 +193,11 @@ export default function SubmitProposalPage() {
     if (eventEndDate && eventEndDate < eventDate) return notify("The end date cannot be earlier than the proposed start date.");
     if (!eventTime) return notify("Please set the start time of the event. The event status follows this date and time automatically.");
     if (eventEndTime && eventEndTime <= eventTime) return notify("The end time must be later than the start time.");
+    if (eventDate < todayKey()) return notify("Backdated events are not allowed. " + PAST_SCHEDULE_MESSAGE);
+    if (isScheduleInPast(eventDate, eventTime)) {
+      return notify("The start time you selected has already passed today. " + PAST_SCHEDULE_MESSAGE);
+    }
+    if (submitLockRef.current || submitting) return;
 
     const bannerErr = validateFiles(imageFiles);
     if (bannerErr) return notify(bannerErr);
@@ -234,6 +244,10 @@ export default function SubmitProposalPage() {
       if (!proceed) return;
     }
 
+    // Re-check after the duplicate prompt - the clock may have moved past the start time.
+    if (isScheduleInPast(eventDate, eventTime)) return notify(PAST_SCHEDULE_MESSAGE);
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
 
     try {
@@ -350,6 +364,7 @@ export default function SubmitProposalPage() {
       console.error("Proposal submission error:", err);
       notify("Error submitting proposal: " + (err.message || "Unknown error"));
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -532,6 +547,7 @@ export default function SubmitProposalPage() {
                 <input
                   type="date"
                   required
+                  min={minDate || undefined}
                   value={eventDate}
                   onChange={(e) => setEventDate(e.target.value)}
                   className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
@@ -544,12 +560,18 @@ export default function SubmitProposalPage() {
                 </label>
                 <input
                   type="date"
+                  min={eventDate || minDate || undefined}
                   value={eventEndDate}
                   onChange={(e) => setEventEndDate(e.target.value)}
                   className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
                 />
               </div>
             </div>
+            {minDate && eventDate && isScheduleInPast(eventDate, eventTime || "23:59") && (
+              <p role="alert" className="text-[11px] text-red-600 font-bold -mt-3">
+                Backdated events are not allowed. {PAST_SCHEDULE_MESSAGE}
+              </p>
+            )}
             <p className="text-[11px] text-gray-400 font-medium -mt-3">
               The day the event concludes. If left blank, it defaults to a single-day event ending on the Proposed Date.
             </p>
