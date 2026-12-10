@@ -455,14 +455,6 @@ export default function SubmitProposalPage() {
   return (
     <div className="daet-ui max-w-3xl mx-auto py-10 px-4 space-y-6">
       <div className="flex flex-wrap gap-3">
-        {isOrganizer && (
-          <Link
-            href="/organizer/dashboard"
-            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white rounded-xl text-xs font-bold transition-all uppercase tracking-wider shadow-sm"
-          >
-            ← Back to Organizer Dashboard
-          </Link>
-        )}
         <Link
           href="/programs"
           className="inline-flex items-center gap-2 px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-900 rounded-xl text-xs font-bold transition-all uppercase tracking-wider"

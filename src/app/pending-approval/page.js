@@ -1,17 +1,8 @@
 "use client";
 
-import { supabase } from "@/lib/supabase";
-import { useRouter } from "next/navigation";
 import Button from "@/components/ui/Button";
 
 export default function PendingApprovalPage() {
-  const router = useRouter();
-
-  const handleSignOut = async () => {
-    await supabase.auth.signOut();
-    router.push("/login");
-  };
-
   return (
     <div className="max-w-lg mx-auto py-16 px-4 text-center">
       <div className="bg-white p-10 rounded-[40px] shadow-2xl border border-amber-100 space-y-6">
@@ -40,12 +31,6 @@ export default function PendingApprovalPage() {
               Browse Public Schedule
             </Button>
           </a>
-          <button
-            onClick={handleSignOut}
-            className="text-xs text-gray-400 font-bold uppercase tracking-wider hover:text-gray-600 pt-2 block mx-auto"
-          >
-            Sign Out
-          </button>
         </div>
       </div>
     </div>
