@@ -1729,6 +1729,9 @@ export default function UnifiedAdminDashboard() {
                         <p><strong>Venue Location:</strong> {event.venue || "TBA"}</p>
                         <p><strong>Proposed Date:</strong> {event.event_date || "TBA"}</p>
                         <p><strong>Time:</strong> {formatTimeRange(event) || "Not set"}</p>
+                        {event.registration_deadline && (
+                          <p><strong>Registration deadline:</strong> {formatDate(event.registration_deadline)}</p>
+                        )}
                         <p><strong>Registration fee:</strong> {event.is_paid ? `${peso(event.fee_amount)} (paid event)` : "Free"}</p>
                         <p>
                           <strong>Registered participants:</strong> {eventRegCount}
@@ -2503,6 +2506,7 @@ export default function UnifiedAdminDashboard() {
                     <p><strong>Venue:</strong> {ev.venue || "TBA"}</p>
                     <p><strong>Date:</strong> {formatDate(ev.event_date || ev.date)}</p>
                     <p><strong>Time:</strong> {formatTimeRange(ev) || "Not set"}</p>
+                    {ev.registration_deadline && <p><strong>Registration deadline:</strong> {formatDate(ev.registration_deadline)}</p>}
                     {regType === "group" && <p><strong>Members per group:</strong> {ev.team_size || "N/A"}</p>}
                     {regType === "group" && <p><strong>Team spots:</strong> {ev.max_slots || "Unlimited"} ({teamRegs.length} registered)</p>}
                     {regType === "single" && <p><strong>Attendee quota:</strong> {ev.max_slots || "Unlimited"}</p>}
