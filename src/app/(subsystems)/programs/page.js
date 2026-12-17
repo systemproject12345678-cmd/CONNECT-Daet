@@ -139,6 +139,13 @@ const getPhase = (status) => {
   return "Upcoming";
 };
 
+// Registration deadlines are calendar days in Philippine time, the same as the database check.
+const manilaDateKey = (d = new Date()) =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+
+const isRegistrationClosed = (ev, now = new Date()) =>
+  Boolean(ev?.registration_deadline) && manilaDateKey(now) > String(ev.registration_deadline).slice(0, 10);
+
 const parseDate = (v) => {
   if (!v) return null;
   const d = /^\d{4}-\d{2}-\d{2}$/.test(v) ? new Date(`${v}T00:00:00`) : new Date(v);
@@ -739,6 +746,8 @@ export default function ProgramsPage() {
           : "You are already registered for this event. You can review your Serial ID in your Tourist Portal.",
         "info"
       );
+    } else if (isRegistrationClosed(event)) {
+      notify(`Registration for this event closed on ${formatLongDate(event.registration_deadline)}.`, "info");
     } else {
       const max = event.max_slots ? parseInt(event.max_slots, 10) : null;
       const current = getConfirmedCount(event.id);
@@ -1004,6 +1013,10 @@ export default function ProgramsPage() {
           .some((field) => field.toLowerCase().includes(q));
       })
       .sort((a, b) => {
+        // Completed events always sit at the very bottom; everything else keeps its usual order.
+        const doneA = getPhase(a.status) === "Completed" ? 1 : 0;
+        const doneB = getPhase(b.status) === "Completed" ? 1 : 0;
+        if (doneA !== doneB) return doneA - doneB;
         const ca = a.created_at ? new Date(a.created_at).getTime() : 0;
         const cb = b.created_at ? new Date(b.created_at).getTime() : 0;
         if (cb !== ca) return cb - ca;
@@ -1320,6 +1333,8 @@ export default function ProgramsPage() {
                 const isFreeWithoutLimit = isInterestOnly || (!item.is_paid && max === null && !isGroup);
                 const myReg = myRegistrationsByEventId[String(item.id)];
                 const mySerial = myReg ? resolveRegistrationSerial(myReg) : "";
+                const hasDeadline = !isInterestOnly && Boolean(item.registration_deadline);
+                const registrationClosed = hasDeadline && isRegistrationClosed(item, now);
 
                 return (
                   <article
@@ -1408,6 +1423,15 @@ export default function ProgramsPage() {
                         <div className="flex gap-2"><dt className="font-bold text-slate-800 dark:text-slate-200">Host</dt><dd className="truncate">{item.organizer_name || "Municipal Tourism Office"}</dd></div>
                         <div className="flex gap-2"><dt className="font-bold text-slate-800 dark:text-slate-200">Date</dt><dd>{formatEventDateRange(item.event_date || item.date, item.end_date)}</dd></div>
                         <div className="flex gap-2"><dt className="font-bold text-slate-800 dark:text-slate-200">Time</dt><dd>{formatTimeRange(item) || "To be announced"}</dd></div>
+                        {hasDeadline && (
+                          <div className="flex gap-2">
+                            <dt className="font-bold text-slate-800 dark:text-slate-200">Register by</dt>
+                            <dd className={registrationClosed ? "text-red-600 dark:text-red-400" : undefined}>
+                              {formatLongDate(item.registration_deadline)}
+                              {registrationClosed && phase !== "Completed" ? " (closed)" : ""}
+                            </dd>
+                          </div>
+                        )}
                       </dl>
                     </div>
 
@@ -1429,7 +1453,7 @@ export default function ProgramsPage() {
                       ) : (
                         <button
                           onClick={(e) => handleParticipateClick(e, item)}
-                          disabled={phase === "Completed" || myRegisteredIds.includes(String(item.id)) || isFull}
+                          disabled={phase === "Completed" || myRegisteredIds.includes(String(item.id)) || isFull || registrationClosed}
                           className={`flex-1 py-2.5 disabled:cursor-not-allowed rounded-xl font-bold text-xs transition-all shadow-sm ${
                             regInfo(item.id)
                               ? regInfo(item.id).cls
@@ -1444,6 +1468,8 @@ export default function ProgramsPage() {
                             ? "Quota Full"
                             : phase === "Completed"
                             ? "Event ended"
+                            : registrationClosed
+                            ? "Registration closed"
                             : isGroup
                             ? item.is_paid
                               ? `Register a team - ${peso(item.fee_amount)}`
