@@ -16,6 +16,8 @@ import {
   PAST_SCHEDULE_MESSAGE,
   findActiveDuplicateEvent,
   duplicateEventMessage,
+  findVenueTimeConflict,
+  venueConflictMessage,
 } from "@/lib/bookingRules";
 
 const PROPOSAL_SERIAL_STORAGE_KEY = "daet_proposal_serials_v1";
@@ -193,6 +195,20 @@ export default function SubmitProposalPage() {
     [existingEvents, eventName, eventDate, eventTime, isOrganizer, sessionUser]
   );
 
+  // Hard block: another pending or approved event that is not over yet uses the same venue at
+  // overlapping hours. The database enforces the same rule.
+  const blockingVenueConflict = useMemo(
+    () =>
+      findVenueTimeConflict(existingEvents, {
+        venue,
+        event_date: eventDate,
+        end_date: eventEndDate || eventDate,
+        event_time: eventTime,
+        event_end_time: eventEndTime,
+      }),
+    [existingEvents, venue, eventDate, eventEndDate, eventTime, eventEndTime]
+  );
+
   const bannerPreviews = useMemo(() => {
     return imageFiles
       .map((item) => {
@@ -264,6 +280,7 @@ export default function SubmitProposalPage() {
     }
 
     if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate));
+    if (blockingVenueConflict) return notify(venueConflictMessage(blockingVenueConflict));
 
     // Re-check against the latest list right before saving - another proposal may have just been made.
     const { data: latestSameName } = await supabase
@@ -722,6 +739,11 @@ export default function SubmitProposalPage() {
 
               <TimePicker label="End Time" optional value={eventEndTime} onChange={setEventEndTime} />
             </div>
+            {blockingVenueConflict && (
+              <p role="alert" className="text-[11px] text-red-600 font-bold -mt-3">
+                {venueConflictMessage(blockingVenueConflict)}
+              </p>
+            )}
             <p className="text-[11px] text-gray-400 font-medium -mt-3">
               Once approved, the event shows as Upcoming, Ongoing and Completed automatically based on this date and time.
               Without an end time, the event stays Ongoing until the end of its date.
@@ -757,7 +779,7 @@ export default function SubmitProposalPage() {
 
               {registrationType === "interested" && (
                 <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-100 rounded-xl p-3 font-medium">
-                  Once the Tourism Office approves this event, tourists will only see an <strong>Interested</strong> button on it
+                  Once the Tourism Office approves this event, tourists will only see an <strong>Interested</strong>{" "}button on it
                   (no &ldquo;Join this event&rdquo;). You will be able to see how many tourists are interested from your Organizer Dashboard, so you know how many people to expect.
                 </p>
               )}
