@@ -107,6 +107,7 @@ export default function SubmitProposalPage() {
   const [eventEndDate, setEventEndDate] = useState("");
   const [eventTime, setEventTime] = useState("");
   const [eventEndTime, setEventEndTime] = useState("");
+  const [registrationDeadline, setRegistrationDeadline] = useState("");
   const [description, setDescription] = useState("");
 
   const [imageFiles, setImageFiles] = useState([]);
@@ -231,6 +232,14 @@ export default function SubmitProposalPage() {
     const propErr = validateFiles(proposalFiles);
     if (propErr) return notify(propErr);
 
+    if (registrationType !== "interested" && registrationDeadline) {
+      if (registrationDeadline < todayKey()) return notify("The registration deadline cannot be in the past.");
+      const lastEventDay = eventEndDate || eventDate;
+      if (registrationDeadline > lastEventDay) {
+        return notify("The registration deadline cannot be later than the last day of the event.");
+      }
+    }
+
     if (registrationType === "group") {
       const size = parseInt(teamSize, 10);
       if (!(size >= 2 && size <= 50)) return notify("Please set how many members each group has (between 2 and 50).");
@@ -328,6 +337,7 @@ export default function SubmitProposalPage() {
         registration_type: registrationType,
         team_size: registrationType === "group" ? parseInt(teamSize, 10) : null,
         max_slots: registrationType !== "interested" && maxSlots ? parseInt(maxSlots, 10) : null,
+        registration_deadline: registrationType !== "interested" && registrationDeadline ? registrationDeadline : null,
         status: "Pending",
         is_paid: paidEvent,
         fee_amount: paidEvent ? parseFloat(feeAmount) : null,
@@ -388,6 +398,7 @@ export default function SubmitProposalPage() {
       setEventEndDate("");
       setEventTime("");
       setEventEndTime("");
+      setRegistrationDeadline("");
       setDescription("");
       setImageFiles([]);
       setProposalFiles([]);
@@ -794,6 +805,26 @@ export default function SubmitProposalPage() {
                       onChange={(e) => setMaxSlots(e.target.value)}
                     />
                   </div>
+                </div>
+              )}
+
+              {registrationType !== "interested" && (
+                <div>
+                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">
+                    Registration Deadline (Optional)
+                  </label>
+                  <input
+                    type="date"
+                    min={minDate || undefined}
+                    max={eventEndDate || eventDate || undefined}
+                    value={registrationDeadline}
+                    onChange={(e) => setRegistrationDeadline(e.target.value)}
+                    className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-700"
+                  />
+                  <p className="text-[11px] text-gray-400 font-medium mt-2">
+                    The last day tourists can register. Once approved, it is shown on the event card in the Programs page and
+                    registration closes after this date. If left blank, registration stays open until the event ends.
+                  </p>
                 </div>
               )}
             </div>
