@@ -279,7 +279,7 @@ export default function SubmitProposalPage() {
       }
     }
 
-    if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate));
+    if (blockingDuplicate) return notify(duplicateEventMessage(blockingDuplicate), "error");
     if (blockingVenueConflict) return notify(venueConflictMessage(blockingVenueConflict));
 
     // Re-check against the latest list right before saving - another proposal may have just been made.
@@ -293,7 +293,7 @@ export default function SubmitProposalPage() {
       event_time: eventTime,
       organizer_id: isOrganizer && sessionUser ? sessionUser.id : null,
     });
-    if (liveDuplicate) return notify(duplicateEventMessage(liveDuplicate));
+    if (liveDuplicate) return notify(duplicateEventMessage(liveDuplicate), "error");
 
     if (duplicateWarnings.length > 0) {
       const summary = duplicateWarnings
