@@ -1,7 +1,7 @@
 // Shared booking rules used by the Tourist, Organizer, Admin and public pages.
 // The same rules are enforced in the database by supabase/migrations/*_booking_integrity.sql,
 // so these checks are for a clear UI message - the database has the final say.
-import { getEventWindow, DAY_MS } from "@/lib/eventSchedule";
+import { getEventWindow, DAY_MS, formatTimeRange } from "@/lib/eventSchedule";
 
 const norm = (s) => (s == null ? "" : String(s).trim().toLowerCase());
 
@@ -99,6 +99,35 @@ export function findActiveDuplicateEvent(events, candidate, now = new Date()) {
 export function duplicateEventMessage(ev) {
   const when = [ev?.event_date, ev?.event_time ? String(ev.event_time).slice(0, 5) : ""].filter(Boolean).join(" ");
   return `The event "${ev?.event_name}"${when ? ` (${when})` : ""} already exists and is not completed yet. You can create this event again once it is completed.`;
+}
+
+// Venues left blank are saved as "To be announced"; those never block another proposal.
+const UNSET_VENUES = ["", "to be announced", "tba"];
+
+// Another active event (pending or approved, not yet over) at the same venue whose hours overlap
+// the candidate's. Venue names match ignoring capital letters and extra spaces.
+// The database enforces the same rule (daet_program_venue_guard).
+export function findVenueTimeConflict(events, candidate, now = new Date()) {
+  const venue = normName(candidate?.venue);
+  if (UNSET_VENUES.includes(venue) || !candidate?.event_time) return null;
+  const win = getEventWindow(candidate);
+  if (!win) return null;
+  return (
+    (events || []).find((ev) => {
+      if (!ev || (candidate.id != null && String(ev.id) === String(candidate.id))) return false;
+      if (normName(ev.venue) !== venue) return false;
+      if (INACTIVE_EVENT_STATUSES.includes(norm(ev.status))) return false;
+      const other = getEventWindow(ev);
+      if (!other || other.end.getTime() <= now.getTime()) return false;
+      return other.start.getTime() < win.end.getTime() && win.start.getTime() < other.end.getTime();
+    }) || null
+  );
+}
+
+export function venueConflictMessage(ev) {
+  const time = formatTimeRange(ev);
+  const when = [ev?.event_date, time].filter(Boolean).join(", ");
+  return `The venue "${ev?.venue}" is already booked for "${ev?.event_name}"${when ? ` (${when})` : ""} at an overlapping time. Please choose another venue, date or time.`;
 }
 
 // True while the event's own date and time say it is happening (works for Rescheduled events too).
